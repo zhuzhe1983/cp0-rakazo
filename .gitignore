@@ -1,0 +1,12 @@
+build/
+dist/
+artifacts/*.deb
+artifacts/stage.*/
+.DS_Store
+.sconsign.dblite
+*.o
+*.a
+*.pyc
+__pycache__/
+tests/build/
+tmp/

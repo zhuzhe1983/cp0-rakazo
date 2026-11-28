@@ -1,0 +1,14 @@
+Package: rakazo
+Version: 0.3.0-m5stack1
+Architecture: arm64
+Maintainer: Zhu Zhe <1917345+zhuzhe1983@users.noreply.github.com>
+Section: APPLaunch
+Priority: optional
+Depends: libc6, libstdc++6, libcurl4t64 | libcurl4, libinput10, libxkbcommon0, libudev1, ca-certificates, fonts-dejavu-core
+Recommends: ffmpeg, pulseaudio-utils | pipewire-pulse, alsa-utils
+Homepage: https://github.com/CardputerZero/Rakazo
+Description: Rakazo AI teammates client for CardputerZero
+ Native LVGL 9.5 client for self-hosted and cloud Rakazo workspaces.
+ Supports streaming replies, tool activity display, inline web and artifact
+ images, auto-allowed host computer bridge for bots, voice STT/TTS, spaces,
+ approvals, and routines.

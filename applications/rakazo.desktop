@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Rakazo
+Exec=/usr/share/APPLaunch/bin/M5CardputerZero-Rakazo
+Terminal=false
+Icon=share/images/rakazo.png
+Type=Application
