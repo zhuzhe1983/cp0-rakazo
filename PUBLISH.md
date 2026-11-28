@@ -21,7 +21,7 @@ Portal: <https://dev.cardputer.cc/#/mine> (submissions & uploads: <https://dev.c
 ## Source and Ownership
 
 - Public source repository: <https://github.com/zhuzhe1983/cp0-rakazo>
-- Source branch / commit: `main` (pushed on 2026-11-28)
+- Source branch / release tag / initial commit: `main` / tag `v0.3.0-m5stack1` (`bc24f093e5edb7878192ca3fbdd76a992dd1fbe8`)
 - GitHub Release buffer asset URL & digest:
   - Release tag: <https://github.com/zhuzhe1983/packages/releases/tag/czdev-buffer>
   - Asset URL: <https://github.com/zhuzhe1983/packages/releases/download/czdev-buffer/rakazo_0.3.0-m5stack1_arm64.deb>
@@ -79,25 +79,25 @@ Portal: <https://dev.cardputer.cc/#/mine> (submissions & uploads: <https://dev.c
 
 ## Submission Result
 
-- Status: `submitted — awaiting new-app video attachment & maintainer review`
-- Submitted at: `2026-11-28T12:16:49Z` (`2026-11-28 20:16:49 +08:00`)
+- Status: `submitted — CI passed (0 warnings), demo video posted, awaiting maintainer review`
+- Submitted at: `2026-11-28T12:16:49Z` (`2026-11-28 20:16:49 +08:00`); `source_repo` updated at `2026-11-28T12:29:35Z` (PR head `8db4b990afa23e8f790aab53bae7ab1ab905ba98`)
 - Submission type: `new app` (`rakazo` `0.3.0-m5stack1`, `arm64`)
 - PR route: contributor fork `zhuzhe1983/packages:publish/rakazo-0.3.0-m5stack1-1795868189` -> `CardputerZero/packages:main` (runs full `validate-pr.yml` CI)
 - Tracking / pull-request URL: <https://github.com/CardputerZero/packages/pull/1044>
-- Actions URLs:
-  - Validate Package PR (`SUCCESS`): <https://github.com/CardputerZero/packages/actions/runs/46143861236>
-  - Capture Submission to Staging (`SUCCESS`): <https://github.com/CardputerZero/packages/actions/runs/46143861310>
-  - Comment Package Validation (`SUCCESS`): <https://github.com/CardputerZero/packages/actions/runs/46143885990>
-- Validation report: **Passed (`## ✅ Package Validation Passed`)** — verified bot comment <https://github.com/CardputerZero/packages/pull/1044#issuecomment-7239123898>. Full policy validation ran and passed (4 files, 1 arm64 ELF, SHA-256 `4f540b8caa1b8aeac8d3f762a750065d5503fb4f8fa937e3adaab0e62cd25754`, only non-blocking advisory: optional `source_repo`). Will not auto-merge per new-app policy until demo video is attached and maintainer approves/merges.
-- Merge commit/time: pending maintainer review after demo video upload
+- Actions URLs (latest commit `8db4b99`):
+  - Validate Package PR (`SUCCESS`): <https://github.com/CardputerZero/packages/actions/runs/46144922113>
+  - Capture Submission to Staging (`SUCCESS`): <https://github.com/CardputerZero/packages/actions/runs/46144920136>
+  - Comment Package Validation (`SUCCESS`): <https://github.com/CardputerZero/packages/actions/runs/46144943940>
+- Validation report: **Passed (`## ✅ Package Validation Passed`, 0 warnings)** — verified bot comment <https://github.com/CardputerZero/packages/pull/1044#issuecomment-7239269469>. Full policy validation ran and passed (4 files, 1 arm64 ELF, SHA-256 `4f540b8caa1b8aeac8d3f762a750065d5503fb4f8fa937e3adaab0e62cd25754`, `source_repo: https://github.com/zhuzhe1983/cp0-rakazo`, zero warnings/suggestions). Will not auto-merge per new-app policy until maintainer approves/merges.
+- Merge commit/time: pending maintainer review
 - Packages deployment / website registry synchronization: pending PR #1044 merge
 
 ## Review Evidence
 
-- Physical-device demo video path: recorded by user; pending upload to PR #1044 comment thread
-- Video shows launch, main functionality and exit: pending upload & maintainer review
-- Video attachment / PR comment URL: pending (post in <https://github.com/CardputerZero/packages/pull/1044>)
-- New-app maintainer review: pending (PR #1044 is `OPEN`, all automated checks green)
+- Physical-device demo video path: attached directly to PR #1044 by `zhuzhe1983`
+- Video shows launch, main functionality and exit: attached by uploader for maintainer review
+- Video attachment / PR comment URL: <https://github.com/CardputerZero/packages/pull/1044#issuecomment-7239192939>
+- New-app maintainer review: pending (PR #1044 is `OPEN`, all automated checks green with 0 warnings)
 - Actual published icon / screenshot paths (in PR #1044):
   - `pool/main/rakazo/rakazo.png`
   - `pool/main/rakazo/screenshots/rakazo-roster-320x170.png`
