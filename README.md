@@ -1,12 +1,47 @@
-# Rakazo for CardputerZero
+<div align="center">
+  <img src="share/images/rakazo.png" width="96" height="96" alt="Rakazo Icon" />
+  <h1>Rakazo for CardputerZero</h1>
+  <p><strong>Native 320 × 170 LVGL 9.5 client for self-hosted and cloud <a href="https://github.com/elie222/rakazo">Rakazo</a> AI teammates on CardputerZero</strong></p>
+  <p>SSE Streaming Chat · Bidirectional Voice (STT/TTS) · Inline Images · Auto PC Bridge · Standalone Kandao Focus Camera Skill</p>
+  <p>
+    <a href="https://cardputer.cc">CardputerZero Store (Code: <code>RKZO</code>)</a> ·
+    <a href="https://github.com/zhuzhe1983/cp0-KandaoFocus">KandaoFocus App</a> ·
+    <a href="https://github.com/zhuzhe1983/esp32-KandaoFocus">ESP32 Focus Bridge</a>
+  </p>
+</div>
 
-Native 320 × 170 LVGL 9.5 client for self-hosted and cloud [Rakazo](https://github.com/elie222/rakazo) AI teammates on CardputerZero.
+---
 
 ## Screenshots
 
-| Roster | Chat & Inline Image | Approval Card | Settings & PC Bridge | Sign In |
-| --- | --- | --- | --- | --- |
-| ![Roster](store/screenshots/rakazo-roster-320x170.png) | ![Chat](store/screenshots/rakazo-chat-320x170.png) | ![Approval](store/screenshots/rakazo-approval-320x170.png) | ![Settings](store/screenshots/rakazo-settings-v04-320x170.png) | ![Login](store/screenshots/rakazo-login-320x170.png) |
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="store/screenshots/rakazo-roster-320x170.png" width="340" alt="Roster &amp; Spaces" /><br />
+      <b>Spaces, Agents &amp; Group Chats Roster</b>
+    </td>
+    <td align="center" width="50%">
+      <img src="store/screenshots/rakazo-chat-320x170.png" width="340" alt="SSE Streaming Chat &amp; Inline Image" /><br />
+      <b>Live SSE Chat, Tool Activity &amp; Inline Images</b>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="store/screenshots/rakazo-approval-320x170.png" width="340" alt="Human-in-the-Loop Approval Card" /><br />
+      <b>Human-in-the-Loop Approvals &amp; Choices</b>
+    </td>
+    <td align="center" width="50%">
+      <img src="store/screenshots/rakazo-settings-v04-320x170.png" width="340" alt="Settings, PC Bridge &amp; Focus Skill Synced v2" /><br />
+      <b>PC Bridge &amp; Built-in Kandao Focus Skill (Synced v2)</b>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2">
+      <img src="store/screenshots/rakazo-login-320x170.png" width="340" alt="Sign In (Password / 6-Digit Email Code)" /><br />
+      <b>Self-Hosted / Cloud Sign In (Password &amp; 6-Digit Email OTP)</b>
+    </td>
+  </tr>
+</table>
 
 ## Features
 
@@ -28,7 +63,7 @@ Native 320 × 170 LVGL 9.5 client for self-hosted and cloud [Rakazo](https://git
   - Works completely standalone **without** the `KandaoFocus` app installed.
   - Bundles `share/skills/kandao-focus/` (`SKILL.md`, zero-dependency stdlib `scripts/kandao_focus_ctl.py`, `references/protocol.md`), udev rules (`99-rakazo-kandao-focus.rules`), and a native C++ headless controller (`M5CardputerZero-Rakazo --kandao-focus ...` / `rakazo-kandao-focus`).
   - Automatically syncs/upgrades the `kandao-focus` skill on the connected Rakazo workspace via `/rpc/agentSkills/*` and provisions `skills/kandao-focus/` into local PC Bridge bot workspaces (toggleable in Settings -> `Focus Skill`).
-  - Supports both **USB direct** (`3283:1110` via Linux `USBDEVFS_CONTROL` + `UVCIOC_CTRL_QUERY` fallback + V4L2 snapshot) and **LAN ESP32 Focus Bridge** (WS-Discovery + HTTP REST/snapshot), enforcing host-timed STOP and AI-tracking pause/restore safety invariants.
+  - Supports both **USB direct** (`3283:1110` via Linux `USBDEVFS_CONTROL` + `UVCIOC_CTRL_QUERY` fallback + V4L2 snapshot) and **LAN ESP32 Focus Bridge** ([zhuzhe1983/esp32-KandaoFocus](https://github.com/zhuzhe1983/esp32-KandaoFocus), WS-Discovery + HTTP REST/snapshot), enforcing host-timed STOP and AI-tracking pause/restore safety invariants.
 - **Bidirectional Voice (STT & TTS)**
   - On-device microphone recording over ES8389 `AMIC` with automatic gain control (AGC) and server STT (`/rpc/audio/transcribe`).
   - On-demand and auto TTS reply playback (`/rpc/audio/synthesize`) through CardputerZero speaker output.
