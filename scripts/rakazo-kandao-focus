@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ -x "$SELF_DIR/M5CardputerZero-Rakazo" ]; then
+    exec "$SELF_DIR/M5CardputerZero-Rakazo" --kandao-focus "$@"
+fi
+SCRIPT="/usr/share/APPLaunch/share/rakazo/skills/kandao-focus/scripts/kandao_focus_ctl.py"
+if [ -f "$SCRIPT" ]; then
+    exec python3 "$SCRIPT" "$@"
+fi
+echo '{"ok":false,"error":"Kandao Focus controller not found"}' >&2
+exit 1

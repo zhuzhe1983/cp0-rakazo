@@ -33,14 +33,32 @@ namespace {
 
 constexpr int kScreenW = 320;
 constexpr int kScreenH = 170;
-constexpr int kHeaderH = 22;
-constexpr int kQuickBarH = 26;
-constexpr int kHintBarH = 20;
+constexpr int kHeaderH = 24;
+constexpr int kQuickBarH = 23;
+constexpr int kHintBarH = 21;
 constexpr uint64_t kLongEscMs = 850;
 
 // Exact CardputerZero framebuffer-local centers aligned over physical keys 4/5/6/7/8
 constexpr int kQuickSlotCenters[5] = {48, 104, 160, 216, 272};
 constexpr int kQuickLaneW = 54;
+constexpr uint32_t kMarqueePxPerSec = 22;  // Gentle, strictly constant linear scroll speed
+
+// Compute unclamped linear duration (ms) for LV_LABEL_LONG_SCROLL_CIRCULAR so all rows
+// scroll at the exact same constant speed regardless of text length (bypassing LVGL's 10s cap).
+void set_constant_marquee(lv_obj_t *lbl, const char *text, const lv_font_t *font, uint32_t px_per_sec = kMarqueePxPerSec) {
+    if (!lbl || !font) return;
+    const char *safe_txt = text ? text : "";
+    lv_point_t sz = {0, 0};
+    lv_text_get_size(&sz, safe_txt, font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    int32_t sp_w = lv_font_get_glyph_width(font, ' ', ' ');
+    int32_t dist = sz.x + sp_w * 3;  // Matches LVGL's LV_LABEL_WAIT_CHAR_COUNT (3 spaces)
+    uint32_t speed = px_per_sec > 0 ? px_per_sec : 22u;
+    uint32_t dur_ms = dist > 0 ? static_cast<uint32_t>((static_cast<uint64_t>(dist) * 1000u) / speed) : 3000u;
+    if (dur_ms < 2500u) dur_ms = 2500u;
+    lv_obj_set_style_anim_duration(lbl, dur_ms, 0);
+    lv_label_set_long_mode(lbl, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_label_set_text(lbl, safe_txt);
+}
 
 // Rakazo Dark UI Tokens
 constexpr uint32_t kColBg        = 0x141414;
@@ -132,8 +150,9 @@ RakazoApp::RakazoApp(RakazoClient &client, std::string exe_dir)
 RakazoApp::~RakazoApp() {
 #if LV_USE_TINY_TTF
     auto destroy_set = [](FontSet &fs) {
-        if (fs.f12) { lv_tiny_ttf_destroy(fs.f12); fs.f12 = nullptr; }
         if (fs.f14) { lv_tiny_ttf_destroy(fs.f14); fs.f14 = nullptr; }
+        if (fs.f15) { lv_tiny_ttf_destroy(fs.f15); fs.f15 = nullptr; }
+        if (fs.f16) { lv_tiny_ttf_destroy(fs.f16); fs.f16 = nullptr; }
     };
     destroy_set(font_latin_);
     destroy_set(font_mono_);
@@ -143,7 +162,7 @@ RakazoApp::~RakazoApp() {
 }
 
 void RakazoApp::init_fonts() {
-    auto load_set = [&](FontProfile prof, FontSet &fs, bool need_14) {
+    auto load_set = [&](FontProfile prof, FontSet &fs, bool need_all_sizes) {
         if (fs.attempted) return;
         fs.attempted = true;
 #if LV_USE_TINY_TTF
@@ -152,16 +171,21 @@ void RakazoApp::init_fonts() {
         for (const auto &path : candidates) {
             std::vector<unsigned char> bytes;
             if (!read_file_bytes(path, bytes)) continue;
-            lv_font_t *f12 = lv_tiny_ttf_create_data(bytes.data(), bytes.size(), 12);
-            if (!f12) continue;
-            lv_font_t *f14 = need_14 ? lv_tiny_ttf_create_data(bytes.data(), bytes.size(), 14) : nullptr;
-            if (need_14 && !f14) {
-                lv_tiny_ttf_destroy(f12);
+            int base_px = need_all_sizes ? 14 : 13;
+            lv_font_t *f14 = lv_tiny_ttf_create_data(bytes.data(), bytes.size(), base_px);
+            if (!f14) continue;
+            lv_font_t *f15 = need_all_sizes ? lv_tiny_ttf_create_data(bytes.data(), bytes.size(), 15) : nullptr;
+            lv_font_t *f16 = need_all_sizes ? lv_tiny_ttf_create_data(bytes.data(), bytes.size(), 16) : nullptr;
+            if (need_all_sizes && (!f15 || !f16)) {
+                lv_tiny_ttf_destroy(f14);
+                if (f15) lv_tiny_ttf_destroy(f15);
+                if (f16) lv_tiny_ttf_destroy(f16);
                 continue;
             }
             fs.data.swap(bytes);
-            fs.f12 = f12;
             fs.f14 = f14;
+            fs.f15 = f15;
+            fs.f16 = f16;
             std::fprintf(stderr, "Rakazo font loaded (%s): %s\n",
                          font_profile_name(prof), path.c_str());
             return;
@@ -186,16 +210,19 @@ void RakazoApp::rebuild_fonts_for_lang(UiLang lang) {
         for (const auto &path : candidates) {
             std::vector<unsigned char> bytes;
             if (!read_file_bytes(path, bytes)) continue;
-            lv_font_t *f12 = lv_tiny_ttf_create_data(bytes.data(), bytes.size(), 12);
-            if (!f12) continue;
             lv_font_t *f14 = lv_tiny_ttf_create_data(bytes.data(), bytes.size(), 14);
-            if (!f14) {
-                lv_tiny_ttf_destroy(f12);
+            lv_font_t *f15 = lv_tiny_ttf_create_data(bytes.data(), bytes.size(), 15);
+            lv_font_t *f16 = lv_tiny_ttf_create_data(bytes.data(), bytes.size(), 16);
+            if (!f14 || !f15 || !f16) {
+                if (f14) lv_tiny_ttf_destroy(f14);
+                if (f15) lv_tiny_ttf_destroy(f15);
+                if (f16) lv_tiny_ttf_destroy(f16);
                 continue;
             }
             fs.data.swap(bytes);
-            fs.f12 = f12;
             fs.f14 = f14;
+            fs.f15 = f15;
+            fs.f16 = f16;
             std::fprintf(stderr, "Rakazo CJK font loaded (%s): %s\n",
                          font_profile_name(prof), path.c_str());
             return;
@@ -207,38 +234,53 @@ void RakazoApp::rebuild_fonts_for_lang(UiLang lang) {
 
     // Match regional CJK strictly to active language; in English mode load SC so
     // Chinese bot replies still render cleanly without boxes.
-    lv_font_t *cjk12 = nullptr;
     lv_font_t *cjk14 = nullptr;
+    lv_font_t *cjk15 = nullptr;
+    lv_font_t *cjk16 = nullptr;
     if (lang == UiLang::Ja) {
         load_cjk(FontProfile::CjkJapanese, font_jp_);
-        cjk12 = font_jp_.f12;
         cjk14 = font_jp_.f14;
+        cjk15 = font_jp_.f15;
+        cjk16 = font_jp_.f16;
     } else {
         load_cjk(FontProfile::CjkSimplifiedChinese, font_sc_);
-        cjk12 = font_sc_.f12;
         cjk14 = font_sc_.f14;
+        cjk15 = font_sc_.f15;
+        cjk16 = font_sc_.f16;
 #if LV_FONT_SOURCE_HAN_SANS_SC_14_CJK
-        if (!cjk12) cjk12 = const_cast<lv_font_t *>(&lv_font_source_han_sans_sc_14_cjk);
         if (!cjk14) cjk14 = const_cast<lv_font_t *>(&lv_font_source_han_sans_sc_14_cjk);
+        if (!cjk15) cjk15 = const_cast<lv_font_t *>(&lv_font_source_han_sans_sc_14_cjk);
+        if (!cjk16) cjk16 = const_cast<lv_font_t *>(&lv_font_source_han_sans_sc_14_cjk);
 #endif
     }
 
-    if (font_latin_.f12) font_latin_.f12->fallback = cjk12;
-    if (font_latin_.f14) font_latin_.f14->fallback = cjk14 ? cjk14 : cjk12;
-    if (font_mono_.f12)  font_mono_.f12->fallback = cjk12;
+    if (font_latin_.f14) font_latin_.f14->fallback = cjk14;
+    if (font_latin_.f15) font_latin_.f15->fallback = cjk15 ? cjk15 : cjk14;
+    if (font_latin_.f16) font_latin_.f16->fallback = cjk16 ? cjk16 : cjk15;
+    if (font_mono_.f14)  font_mono_.f14->fallback = cjk14;
 }
 
 const lv_font_t *RakazoApp::font_body() const {
-    if (font_latin_.f12) return font_latin_.f12;
-    if (ui_lang_ == UiLang::Ja && font_jp_.f12) return font_jp_.f12;
-    if (font_sc_.f12) return font_sc_.f12;
+    if (font_latin_.f15) return font_latin_.f15;
+    if (ui_lang_ == UiLang::Ja && font_jp_.f15) return font_jp_.f15;
+    if (font_sc_.f15) return font_sc_.f15;
 #if LV_FONT_SOURCE_HAN_SANS_SC_14_CJK
     if (ui_lang_ == UiLang::ZhCn) return &lv_font_source_han_sans_sc_14_cjk;
 #endif
-    return &lv_font_montserrat_12;
+    return &lv_font_montserrat_14;
 }
 
 const lv_font_t *RakazoApp::font_title() const {
+    if (font_latin_.f16) return font_latin_.f16;
+    if (ui_lang_ == UiLang::Ja && font_jp_.f16) return font_jp_.f16;
+    if (font_sc_.f16) return font_sc_.f16;
+#if LV_FONT_SOURCE_HAN_SANS_SC_14_CJK
+    if (ui_lang_ == UiLang::ZhCn) return &lv_font_source_han_sans_sc_14_cjk;
+#endif
+    return &lv_font_montserrat_14;
+}
+
+const lv_font_t *RakazoApp::font_quick() const {
     if (font_latin_.f14) return font_latin_.f14;
     if (ui_lang_ == UiLang::Ja && font_jp_.f14) return font_jp_.f14;
     if (font_sc_.f14) return font_sc_.f14;
@@ -249,8 +291,8 @@ const lv_font_t *RakazoApp::font_title() const {
 }
 
 const lv_font_t *RakazoApp::font_mono() const {
-    if (font_mono_.f12) return font_mono_.f12;
-    return font_body();
+    if (font_mono_.f14) return font_mono_.f14;
+    return font_quick();
 }
 
 void RakazoApp::init() {
@@ -313,12 +355,24 @@ void RakazoApp::tick() {
         int secs = static_cast<int>((t >= snap_.voice_record_started_ms)
                                         ? ((t - snap_.voice_record_started_ms) / 1000u)
                                         : 0u);
-        if (secs != last_rec_seconds_) {
+        if (secs != last_rec_seconds_ || (t - last_voice_ui_ms_) >= 140u) {
             last_rec_seconds_ = secs;
+            last_voice_ui_ms_ = t;
             if (voice_bar_label_) {
-                char buf[96];
-                std::snprintf(buf, sizeof(buf), "● %02d:%02d  %s",
-                              secs / 60, secs % 60, ui_strings(ui_lang_).voice_rec_hint);
+                float lv = client_.live_audio_level();
+                int bars = std::max(0, std::min(5, static_cast<int>(lv * 5.9f)));
+                std::string meter;
+                for (int b = 0; b < 5; ++b) meter += (b < bars) ? "|" : ".";
+                char buf[160];
+                if (!snap_.voice_partial_text.empty()) {
+                    std::snprintf(buf, sizeof(buf), "● %02d:%02d [%s] %s",
+                                  secs / 60, secs % 60, meter.c_str(),
+                                  truncate_utf8(snap_.voice_partial_text, 44).c_str());
+                } else {
+                    std::snprintf(buf, sizeof(buf), "● %02d:%02d [%s] %s",
+                                  secs / 60, secs % 60, meter.c_str(),
+                                  ui_strings(ui_lang_).voice_rec_hint);
+                }
                 lv_label_set_text(voice_bar_label_, buf);
             }
             if (secs >= 29) {
@@ -327,6 +381,7 @@ void RakazoApp::tick() {
         }
     } else {
         last_rec_seconds_ = -1;
+        last_voice_ui_ms_ = 0;
     }
 
     ClientSnapshot next = client_.snapshot();
@@ -481,15 +536,15 @@ void RakazoApp::build_header(lv_obj_t *parent,
     lv_obj_t *dot = lv_obj_create(hdr);
     reset_box_style(dot);
     lv_obj_set_size(dot, 7, 7);
-    lv_obj_set_pos(dot, 7, 7);
+    lv_obj_align(dot, LV_ALIGN_LEFT_MID, 7, 0);
     lv_obj_set_style_radius(dot, 4, 0);
     lv_obj_set_style_bg_color(dot, lv_color_hex(dot_hex), 0);
     lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
 
-    int badge_reserve = badge_text.empty() ? 8 : 74;
+    int badge_reserve = badge_text.empty() ? 8 : 82;
     lv_obj_t *lbl = lv_label_create(hdr);
-    lv_obj_set_pos(lbl, 19, 3);
-    lv_obj_set_width(lbl, kScreenW - 19 - badge_reserve);
+    lv_obj_set_size(lbl, kScreenW - 19 - badge_reserve, 20);
+    lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 19, 0);
     lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_font(lbl, font_title(), 0);
     lv_obj_set_style_text_color(lbl, lv_color_hex(kColText), 0);
@@ -505,12 +560,12 @@ void RakazoApp::build_header(lv_obj_t *parent,
         lv_obj_set_style_radius(pill, 4, 0);
         lv_obj_set_style_pad_hor(pill, 5, 0);
         lv_obj_set_style_pad_ver(pill, 1, 0);
-        lv_obj_set_size(pill, LV_SIZE_CONTENT, 16);
+        lv_obj_set_size(pill, LV_SIZE_CONTENT, 18);
         lv_obj_align(pill, LV_ALIGN_RIGHT_MID, -6, 0);
         lv_obj_remove_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
 
         lv_obj_t *bl = lv_label_create(pill);
-        lv_obj_set_style_text_font(bl, font_body(), 0);
+        lv_obj_set_style_text_font(bl, font_quick(), 0);
         lv_obj_set_style_text_color(bl, lv_color_hex(badge_hex), 0);
         lv_label_set_text(bl, badge_text.c_str());
         lv_obj_center(bl);
@@ -534,22 +589,13 @@ void RakazoApp::build_quick_bar(lv_obj_t *parent, const QuickAction slots[5]) {
         int cx = kQuickSlotCenters[i];
 
         lv_obj_t *lbl = lv_label_create(bar);
-        lv_obj_set_size(lbl, kQuickLaneW, 15);
-        lv_obj_set_pos(lbl, cx - kQuickLaneW / 2, 3);
-        lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
+        lv_obj_set_size(lbl, kQuickLaneW, 18);
+        lv_obj_align(lbl, LV_ALIGN_LEFT_MID, cx - kQuickLaneW / 2, 0);
+        lv_label_set_long_mode(lbl, LV_LABEL_LONG_CLIP);
         lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_style_text_font(lbl, font_body(), 0);
+        lv_obj_set_style_text_font(lbl, font_quick(), 0);
         lv_obj_set_style_text_color(lbl, lv_color_hex(slots[i].primary ? kColAccent : kColText), 0);
         lv_label_set_text(lbl, slots[i].label);
-
-        // Short downward indicator pointing to physical key 4/5/6/7/8
-        lv_obj_t *tick = lv_obj_create(bar);
-        reset_box_style(tick);
-        lv_obj_set_size(tick, 2, 5);
-        lv_obj_set_pos(tick, cx - 1, kQuickBarH - 6);
-        lv_obj_set_style_radius(tick, 1, 0);
-        lv_obj_set_style_bg_color(tick, lv_color_hex(slots[i].primary ? kColAccent : 0x5C5C68), 0);
-        lv_obj_set_style_bg_opa(tick, LV_OPA_COVER, 0);
     }
 }
 
@@ -567,10 +613,10 @@ void RakazoApp::build_hint_bar(lv_obj_t *parent, const char *hint_text) {
 
     lv_obj_t *lbl = lv_label_create(bar);
     lv_obj_set_width(lbl, kScreenW - 12);
-    lv_obj_set_pos(lbl, 6, 3);
+    lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 0);
     lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_font(lbl, font_body(), 0);
+    lv_obj_set_style_text_font(lbl, font_quick(), 0);
     lv_obj_set_style_text_color(lbl, lv_color_hex(kColMuted), 0);
     lv_label_set_text(lbl, hint_text);
 }
@@ -654,10 +700,10 @@ void RakazoApp::build_login_screen(lv_obj_t *root) {
     auto make_field = [&](int y, const char *label, const std::string &val,
                           bool mono, bool password, bool focused, lv_obj_t **out_ta) {
         lv_obj_t *lbl = lv_label_create(root);
-        lv_obj_set_pos(lbl, 6, y + 4);
+        lv_obj_set_pos(lbl, 6, y + 3);
         lv_obj_set_width(lbl, 66);
         lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
-        lv_obj_set_style_text_font(lbl, font_body(), 0);
+        lv_obj_set_style_text_font(lbl, font_quick(), 0);
         lv_obj_set_style_text_color(lbl, lv_color_hex(focused ? kColAccent : kColMuted), 0);
         lv_label_set_text(lbl, label);
 
@@ -673,8 +719,8 @@ void RakazoApp::build_login_screen(lv_obj_t *root) {
         lv_obj_set_style_border_color(ta, lv_color_hex(focused ? kColAccent : kColBorder), 0);
         lv_obj_set_style_radius(ta, 4, 0);
         lv_obj_set_style_pad_hor(ta, 5, 0);
-        lv_obj_set_style_pad_ver(ta, 3, 0);
-        lv_obj_set_style_text_font(ta, mono ? font_mono() : font_body(), 0);
+        lv_obj_set_style_pad_ver(ta, 2, 0);
+        lv_obj_set_style_text_font(ta, mono ? font_mono() : font_quick(), 0);
         lv_obj_set_style_text_color(ta, lv_color_hex(kColText), 0);
         lv_obj_set_style_border_color(ta, lv_color_hex(kColAccent), LV_PART_CURSOR | LV_STATE_FOCUSED);
         if (focused) {
@@ -684,13 +730,13 @@ void RakazoApp::build_login_screen(lv_obj_t *root) {
         *out_ta = ta;
     };
 
-    make_field(26, s.server_label, login_server_, true, false, login_focus_ == 0, &login_ta_server_);
+    make_field(27, s.server_label, login_server_, true, false, login_focus_ == 0, &login_ta_server_);
 
     // Row 1: Auth mode toggle pill
     lv_obj_t *mode_box = lv_obj_create(root);
     reset_box_style(mode_box);
-    lv_obj_set_pos(mode_box, 6, 51);
-    lv_obj_set_size(mode_box, 308, 19);
+    lv_obj_set_pos(mode_box, 6, 52);
+    lv_obj_set_size(mode_box, 308, 20);
     lv_obj_set_style_bg_color(mode_box, lv_color_hex(login_focus_ == 1 ? kColCardFocus : kColSurface), 0);
     lv_obj_set_style_bg_opa(mode_box, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(mode_box, 1, 0);
@@ -700,18 +746,18 @@ void RakazoApp::build_login_screen(lv_obj_t *root) {
 
     lv_obj_t *mode_lbl = lv_label_create(mode_box);
     lv_obj_align(mode_lbl, LV_ALIGN_LEFT_MID, 6, 0);
-    lv_obj_set_style_text_font(mode_lbl, font_body(), 0);
+    lv_obj_set_style_text_font(mode_lbl, font_quick(), 0);
     lv_obj_set_style_text_color(mode_lbl, lv_color_hex(login_focus_ == 1 ? kColAccent : kColText), 0);
     lv_label_set_text(mode_lbl, login_otp_mode_ ? s.auth_mode_otp : s.auth_mode_password);
 
     lv_obj_t *sw_lbl = lv_label_create(mode_box);
     lv_obj_align(sw_lbl, LV_ALIGN_RIGHT_MID, -6, 0);
-    lv_obj_set_style_text_font(sw_lbl, font_body(), 0);
+    lv_obj_set_style_text_font(sw_lbl, font_quick(), 0);
     lv_obj_set_style_text_color(sw_lbl, lv_color_hex(kColMuted), 0);
     lv_label_set_text(sw_lbl, "< Enter >");
 
-    make_field(73, s.email_label, login_email_, false, false, login_focus_ == 2, &login_ta_email_);
-    make_field(98,
+    make_field(75, s.email_label, login_email_, false, false, login_focus_ == 2, &login_ta_email_);
+    make_field(100,
                login_otp_mode_ ? s.otp_label : s.password_label,
                login_otp_mode_ ? login_otp_ : login_password_,
                login_otp_mode_,
@@ -723,7 +769,7 @@ void RakazoApp::build_login_screen(lv_obj_t *root) {
     auto make_btn = [&](int x, int w, const char *text, bool focused, bool primary) {
         lv_obj_t *btn = lv_obj_create(root);
         reset_box_style(btn);
-        lv_obj_set_pos(btn, x, 123);
+        lv_obj_set_pos(btn, x, 125);
         lv_obj_set_size(btn, w, 22);
         lv_obj_set_style_bg_color(btn, lv_color_hex(focused ? kColAccent : (primary ? 0x352216 : kColSurface)), 0);
         lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
@@ -734,7 +780,7 @@ void RakazoApp::build_login_screen(lv_obj_t *root) {
 
         lv_obj_t *bl = lv_label_create(btn);
         lv_obj_center(bl);
-        lv_obj_set_style_text_font(bl, font_body(), 0);
+        lv_obj_set_style_text_font(bl, font_quick(), 0);
         lv_obj_set_style_text_color(bl, lv_color_hex(focused ? 0x141414 : kColText), 0);
         lv_label_set_text(bl, text);
     };
@@ -747,10 +793,10 @@ void RakazoApp::build_login_screen(lv_obj_t *root) {
     std::string note = !snap_.error_message.empty() ? snap_.error_message : snap_.status_message;
     if (!note.empty()) {
         lv_obj_t *nl = lv_label_create(root);
-        lv_obj_set_pos(nl, 168, 127);
+        lv_obj_set_pos(nl, 168, 128);
         lv_obj_set_width(nl, 146);
         lv_label_set_long_mode(nl, LV_LABEL_LONG_DOT);
-        lv_obj_set_style_text_font(nl, font_body(), 0);
+        lv_obj_set_style_text_font(nl, font_quick(), 0);
         lv_obj_set_style_text_color(nl, lv_color_hex(!snap_.error_message.empty() ? kColErr : kColOk), 0);
         lv_label_set_text(nl, note.c_str());
     }
@@ -824,10 +870,13 @@ void RakazoApp::build_roster_screen(lv_obj_t *root) {
             const ChatItem &c = chats[static_cast<size_t>(i)];
             bool sel = (i == roster_index_);
             uint32_t stripe_col = bot_color_hex(c.color);
+            bool is_wait = (c.status == "waiting_input" || c.thread_status == "waiting_input");
+            bool is_run = (c.status == "running" || c.status == "queued" || c.status == "leased");
+            bool has_dot = is_wait || is_run || c.unread;
 
             lv_obj_t *card = lv_obj_create(list);
             reset_box_style(card);
-            lv_obj_set_size(card, kScreenW - 12, 32);
+            lv_obj_set_size(card, kScreenW - 12, 28);
             lv_obj_set_style_bg_color(card, lv_color_hex(sel ? kColCardFocus : kColSurface), 0);
             lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
             lv_obj_set_style_border_width(card, 1, 0);
@@ -835,58 +884,61 @@ void RakazoApp::build_roster_screen(lv_obj_t *root) {
             lv_obj_set_style_radius(card, 5, 0);
             lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
 
+            // Colored agent identity bar on far left
             lv_obj_t *stripe = lv_obj_create(card);
             reset_box_style(stripe);
             lv_obj_set_pos(stripe, 0, 0);
-            lv_obj_set_size(stripe, 4, 30);
+            lv_obj_set_size(stripe, 4, 26);
             lv_obj_set_style_bg_color(stripe, lv_color_hex(stripe_col), 0);
             lv_obj_set_style_bg_opa(stripe, LV_OPA_COVER, 0);
 
-            std::string title_line;
-            if (c.pinned) title_line += std::string("[") + s.badge_pin + "] ";
-            if (c.is_group) title_line += std::string("[") + s.badge_group + "] ";
-            title_line += c.name;
+            int name_x = 9;
+            if (has_dot) {
+                lv_obj_t *dot = lv_obj_create(card);
+                reset_box_style(dot);
+                lv_obj_set_size(dot, 6, 6);
+                lv_obj_align(dot, LV_ALIGN_LEFT_MID, 8, 0);
+                lv_obj_set_style_radius(dot, 3, 0);
+                uint32_t dcol = is_wait ? kColWarn : (is_run ? kColOk : kColUnread);
+                lv_obj_set_style_bg_color(dot, lv_color_hex(dcol), 0);
+                lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+                name_x = 18;
+            }
 
+            // Left: Agent / Group Name (strict single-line large 15px font)
+            std::string title_line = c.is_group ? ("[" + std::string(s.badge_group) + "] " + c.name) : c.name;
             lv_obj_t *name_lbl = lv_label_create(card);
-            lv_obj_set_pos(name_lbl, 9, 2);
-            lv_obj_set_width(name_lbl, 236);
+            lv_obj_set_size(name_lbl, 114 - name_x, 20);
+            lv_obj_align(name_lbl, LV_ALIGN_LEFT_MID, name_x, 0);
             lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_DOT);
             lv_obj_set_style_text_font(name_lbl, font_body(), 0);
-            lv_obj_set_style_text_color(name_lbl, lv_color_hex(kColText), 0);
+            lv_obj_set_style_text_color(name_lbl, lv_color_hex(sel ? 0xFFFFFF : kColText), 0);
             lv_label_set_text(name_lbl, title_line.c_str());
 
-            // Status pill or unread dot on right
-            bool is_wait = (c.status == "waiting_input" || c.thread_status == "waiting_input");
-            bool is_run = (c.status == "running" || c.status == "queued" || c.status == "leased");
-            if (is_wait || is_run) {
-                lv_obj_t *st = lv_label_create(card);
-                lv_obj_align(st, LV_ALIGN_TOP_RIGHT, -6, 2);
-                lv_obj_set_style_text_font(st, font_body(), 0);
-                lv_obj_set_style_text_color(st, lv_color_hex(is_wait ? kColWarn : kColOk), 0);
-                lv_label_set_text(st, is_wait ? s.badge_wait : s.badge_busy);
-            } else if (c.unread) {
-                lv_obj_t *udot = lv_obj_create(card);
-                reset_box_style(udot);
-                lv_obj_set_size(udot, 7, 7);
-                lv_obj_align(udot, LV_ALIGN_TOP_RIGHT, -8, 5);
-                lv_obj_set_style_radius(udot, 4, 0);
-                lv_obj_set_style_bg_color(udot, lv_color_hex(kColUnread), 0);
-                lv_obj_set_style_bg_opa(udot, LV_OPA_COVER, 0);
-            }
-
+            // Right: Latest message horizontal marquee (smooth circular scroll)
             std::string prev = !c.preview.empty() ? c.preview : c.description;
-            if (prev.empty()) prev = c.is_group ? "Group chat" : "Ready";
-            // Collapse newlines in preview
-            for (char &ch : prev) {
-                if (ch == '\n' || ch == '\r') ch = ' ';
+            if (prev.empty()) prev = c.is_group ? "Group" : "Ready";
+            std::string clean_prev;
+            clean_prev.reserve(prev.size());
+            bool prev_sp = false;
+            for (char ch : prev) {
+                if (ch == '\n' || ch == '\r' || ch == '\t' || ch == ' ') {
+                    if (!prev_sp && !clean_prev.empty()) clean_prev.push_back(' ');
+                    prev_sp = true;
+                } else {
+                    clean_prev.push_back(ch);
+                    prev_sp = false;
+                }
             }
+            if (clean_prev.empty()) clean_prev = "Ready";
+            if (clean_prev.size() > 180u) clean_prev = truncate_utf8(clean_prev, 180u);
+
             lv_obj_t *prev_lbl = lv_label_create(card);
-            lv_obj_set_pos(prev_lbl, 9, 16);
-            lv_obj_set_width(prev_lbl, 290);
-            lv_label_set_long_mode(prev_lbl, LV_LABEL_LONG_DOT);
-            lv_obj_set_style_text_font(prev_lbl, font_body(), 0);
-            lv_obj_set_style_text_color(prev_lbl, lv_color_hex(sel ? 0xD0D0DA : kColMuted), 0);
-            lv_label_set_text(prev_lbl, prev.c_str());
+            lv_obj_set_size(prev_lbl, 176, 19);
+            lv_obj_align(prev_lbl, LV_ALIGN_LEFT_MID, 124, 0);
+            lv_obj_set_style_text_font(prev_lbl, font_quick(), 0);
+            lv_obj_set_style_text_color(prev_lbl, lv_color_hex(sel ? 0xE4E4EE : kColMuted), 0);
+            set_constant_marquee(prev_lbl, clean_prev.c_str(), font_quick());
 
             if (sel) focused_card = card;
         }
@@ -957,7 +1009,7 @@ void RakazoApp::build_chat_screen(lv_obj_t *root) {
 
     bool show_voice_bar = snap_.voice_recording || snap_.voice_transcribing ||
                           snap_.voice_preparing || snap_.voice_speaking;
-    int voice_bar_h = show_voice_bar ? 20 : 0;
+    int voice_bar_h = show_voice_bar ? 23 : 0;
 
     lv_obj_t *scroll = lv_obj_create(root);
     reset_box_style(scroll);
@@ -1140,10 +1192,10 @@ void RakazoApp::build_chat_screen(lv_obj_t *root) {
                     lv_label_set_text(aq, ask.question.c_str());
                 }
                 if (!ask.answered && !ask.actions.empty()) {
-                    std::string opts;
-                    for (const auto &act : ask.actions) {
-                        if (!opts.empty()) opts += "  ";
-                        opts += "[" + act.label + "]";
+                    std::string opts = "Enter: ";
+                    for (size_t ai = 0; ai < ask.actions.size(); ++ai) {
+                        if (ai > 0) opts += "  ";
+                        opts += "[" + ask.actions[ai].label + "]";
                     }
                     lv_obj_t *ao = lv_label_create(ac);
                     lv_obj_set_width(ao, kScreenW - 40);
@@ -1234,8 +1286,8 @@ void RakazoApp::build_chat_screen(lv_obj_t *root) {
     if (show_voice_bar) {
         lv_obj_t *vbar = lv_obj_create(root);
         reset_box_style(vbar);
-        lv_obj_set_pos(vbar, 4, kScreenH - kQuickBarH - 19);
-        lv_obj_set_size(vbar, kScreenW - 8, 18);
+        lv_obj_set_pos(vbar, 4, kScreenH - kQuickBarH - 22);
+        lv_obj_set_size(vbar, kScreenW - 8, 21);
         uint32_t bg = snap_.voice_recording ? 0x35161A : (snap_.voice_speaking ? 0x162C20 : 0x2B2016);
         uint32_t bd = snap_.voice_recording ? kColErr : (snap_.voice_speaking ? kColOk : kColAccent);
         lv_obj_set_style_bg_color(vbar, lv_color_hex(bg), 0);
@@ -1246,26 +1298,46 @@ void RakazoApp::build_chat_screen(lv_obj_t *root) {
         lv_obj_remove_flag(vbar, LV_OBJ_FLAG_SCROLLABLE);
 
         lv_obj_t *vl = lv_label_create(vbar);
-        lv_obj_set_width(vl, kScreenW - 18);
+        lv_obj_set_size(vl, kScreenW - 18, 19);
         lv_obj_align(vl, LV_ALIGN_LEFT_MID, 5, 0);
-        lv_label_set_long_mode(vl, LV_LABEL_LONG_DOT);
-        lv_obj_set_style_text_font(vl, font_body(), 0);
+        lv_obj_set_style_text_font(vl, font_quick(), 0);
         lv_obj_set_style_text_color(vl, lv_color_hex(snap_.voice_recording ? 0xFF9C9E : (snap_.voice_speaking ? 0x7CF0A8 : kColAccent)), 0);
         if (snap_.voice_recording) {
             int secs = (snap_.voice_record_started_ms > 0 && now_ms() >= snap_.voice_record_started_ms)
                            ? static_cast<int>((now_ms() - snap_.voice_record_started_ms) / 1000u)
                            : 0;
-            char buf[96];
-            std::snprintf(buf, sizeof(buf), "● %02d:%02d  %s", secs / 60, secs % 60, s.voice_rec_hint);
-            lv_label_set_text(vl, buf);
+            float lv = client_.live_audio_level();
+            int bars = std::max(0, std::min(5, static_cast<int>(lv * 5.9f)));
+            std::string meter;
+            for (int b = 0; b < 5; ++b) meter += (b < bars) ? "|" : ".";
+            char buf[160];
+            if (!snap_.voice_partial_text.empty()) {
+                std::snprintf(buf, sizeof(buf), "● %02d:%02d [%s] %s",
+                              secs / 60, secs % 60, meter.c_str(),
+                              truncate_utf8(snap_.voice_partial_text, 44).c_str());
+            } else {
+                std::snprintf(buf, sizeof(buf), "● %02d:%02d [%s] %s",
+                              secs / 60, secs % 60, meter.c_str(), s.voice_rec_hint);
+            }
+            set_constant_marquee(vl, buf, font_quick());
             voice_bar_label_ = vl;
             last_rec_seconds_ = secs;
         } else if (snap_.voice_transcribing) {
-            lv_label_set_text(vl, s.voice_transcribing);
+            if (!snap_.voice_partial_text.empty()) {
+                std::string txt = "STT: " + truncate_utf8(snap_.voice_partial_text, 48);
+                set_constant_marquee(vl, txt.c_str(), font_quick());
+            } else {
+                set_constant_marquee(vl, s.voice_transcribing, font_quick());
+            }
         } else if (snap_.voice_preparing) {
-            lv_label_set_text(vl, s.voice_preparing);
+            set_constant_marquee(vl, s.voice_preparing, font_quick());
         } else {
-            lv_label_set_text(vl, s.voice_speaking);
+            if (!snap_.voice_speaking_caption.empty()) {
+                std::string txt = "▶ " + truncate_utf8(snap_.voice_speaking_caption, 48);
+                set_constant_marquee(vl, txt.c_str(), font_quick());
+            } else {
+                set_constant_marquee(vl, s.voice_speaking, font_quick());
+            }
         }
     }
 
@@ -1356,20 +1428,32 @@ void RakazoApp::build_compose_screen(lv_obj_t *root) {
 void RakazoApp::build_approval_modal_screen(lv_obj_t *root) {
     const UiStrings &s = ui_strings(ui_lang_);
     std::string title = active_ask_.title.empty() ? s.ask_title_default : active_ask_.title;
-    build_header(root, title, kColWarn, s.badge_wait, kColWarn);
+    build_header(root, title, kColWarn, "ENTER", kColWarn);
 
+    int count = static_cast<int>(active_ask_.actions.size());
+    if (approval_action_index_ >= count) approval_action_index_ = std::max(0, count - 1);
+
+    bool use_vertical_list = (count > 3);
+    if (!use_vertical_list) {
+        for (const auto &act : active_ask_.actions) {
+            std::string txt = act.letter.empty() ? act.label : (act.letter + ". " + act.label);
+            if (txt.size() > 14u) { use_vertical_list = true; break; }
+        }
+    }
+
+    int body_h = use_vertical_list ? 48 : 74;
     lv_obj_t *body = lv_obj_create(root);
     reset_box_style(body);
     lv_obj_set_pos(body, 6, kHeaderH + 4);
-    lv_obj_set_size(body, kScreenW - 12, 74);
+    lv_obj_set_size(body, kScreenW - 12, body_h);
     lv_obj_set_style_bg_color(body, lv_color_hex(kColSurface), 0);
     lv_obj_set_style_bg_opa(body, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(body, 1, 0);
     lv_obj_set_style_border_color(body, lv_color_hex(kColWarn), 0);
     lv_obj_set_style_radius(body, 5, 0);
-    lv_obj_set_style_pad_all(body, 6, 0);
+    lv_obj_set_style_pad_all(body, 5, 0);
     lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(body, 3, 0);
+    lv_obj_set_style_pad_row(body, 2, 0);
 
     std::string desc = active_ask_.question;
     if (!active_ask_.summary.empty()) {
@@ -1378,55 +1462,95 @@ void RakazoApp::build_approval_modal_screen(lv_obj_t *root) {
     }
     if (desc.empty()) desc = s.ask_title_default;
     lv_obj_t *dl = lv_label_create(body);
-    lv_obj_set_width(dl, kScreenW - 26);
+    lv_obj_set_width(dl, kScreenW - 24);
     lv_label_set_long_mode(dl, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_font(dl, font_body(), 0);
     lv_obj_set_style_text_color(dl, lv_color_hex(kColText), 0);
     lv_label_set_text(dl, desc.c_str());
 
-    // Action selector row
-    lv_obj_t *row = lv_obj_create(root);
-    reset_box_style(row);
-    lv_obj_set_pos(row, 6, kHeaderH + 82);
-    lv_obj_set_size(row, kScreenW - 12, 36);
-    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
-    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_style_pad_column(row, 6, 0);
-    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    if (use_vertical_list) {
+        // Scrollable full-width option rows for multi-option / long-label prompts
+        int opt_y = kHeaderH + 4 + body_h + 4;
+        int opt_h = kScreenH - kQuickBarH - opt_y - 2;
+        lv_obj_t *olist = lv_obj_create(root);
+        reset_box_style(olist);
+        lv_obj_set_pos(olist, 6, opt_y);
+        lv_obj_set_size(olist, kScreenW - 12, opt_h);
+        lv_obj_set_style_bg_opa(olist, LV_OPA_TRANSP, 0);
+        lv_obj_set_flex_flow(olist, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_pad_row(olist, 3, 0);
+        lv_obj_set_scrollbar_mode(olist, LV_SCROLLBAR_MODE_AUTO);
 
-    int count = static_cast<int>(active_ask_.actions.size());
-    if (approval_action_index_ >= count) approval_action_index_ = std::max(0, count - 1);
-    int btn_w = count > 0 ? std::min(98, (kScreenW - 18 - (count - 1) * 6) / count) : 90;
-    for (int i = 0; i < count; ++i) {
-        const auto &act = active_ask_.actions[static_cast<size_t>(i)];
-        bool sel = (i == approval_action_index_);
-        bool is_deny = (act.id == "deny" || act.id == "decline");
-        uint32_t accent = is_deny ? kColErr : kColAccent;
+        lv_obj_t *focus_opt = nullptr;
+        for (int i = 0; i < count; ++i) {
+            const auto &act = active_ask_.actions[static_cast<size_t>(i)];
+            bool sel = (i == approval_action_index_);
+            bool is_deny = (act.id == "deny" || act.id == "decline");
+            uint32_t accent = is_deny ? kColErr : kColAccent;
 
-        lv_obj_t *btn = lv_obj_create(row);
-        reset_box_style(btn);
-        lv_obj_set_size(btn, btn_w, 28);
-        lv_obj_set_style_radius(btn, 5, 0);
-        lv_obj_set_style_bg_color(btn, lv_color_hex(sel ? accent : kColSurface), 0);
-        lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(btn, 1, 0);
-        lv_obj_set_style_border_color(btn, lv_color_hex(sel ? accent : kColBorder), 0);
-        lv_obj_remove_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_t *btn = lv_obj_create(olist);
+            reset_box_style(btn);
+            lv_obj_set_size(btn, kScreenW - 12, 24);
+            lv_obj_set_style_radius(btn, 4, 0);
+            lv_obj_set_style_bg_color(btn, lv_color_hex(sel ? accent : kColSurface), 0);
+            lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(btn, 1, 0);
+            lv_obj_set_style_border_color(btn, lv_color_hex(sel ? accent : kColBorder), 0);
+            lv_obj_remove_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
 
-        std::string txt = act.letter.empty() ? act.label : (act.letter + ". " + act.label);
-        lv_obj_t *bl = lv_label_create(btn);
-        lv_obj_set_width(bl, btn_w - 6);
-        lv_label_set_long_mode(bl, LV_LABEL_LONG_DOT);
-        lv_obj_set_style_text_align(bl, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_center(bl);
-        lv_obj_set_style_text_font(bl, font_body(), 0);
-        lv_obj_set_style_text_color(bl, lv_color_hex(sel ? 0x141414 : kColText), 0);
-        lv_label_set_text(bl, txt.c_str());
+            std::string txt = act.letter.empty() ? act.label : (act.letter + ". " + act.label);
+            lv_obj_t *bl = lv_label_create(btn);
+            lv_obj_set_size(bl, kScreenW - 24, 19);
+            lv_obj_align(bl, LV_ALIGN_LEFT_MID, 6, 0);
+            lv_obj_set_style_text_font(bl, font_quick(), 0);
+            lv_obj_set_style_text_color(bl, lv_color_hex(sel ? 0x141414 : kColText), 0);
+            set_constant_marquee(bl, txt.c_str(), font_quick());
+            if (sel) focus_opt = btn;
+        }
+        if (focus_opt) lv_obj_scroll_to_view(focus_opt, LV_ANIM_OFF);
+    } else {
+        // Horizontal compact action buttons for <= 3 short options
+        lv_obj_t *row = lv_obj_create(root);
+        reset_box_style(row);
+        lv_obj_set_pos(row, 6, kHeaderH + 82);
+        lv_obj_set_size(row, kScreenW - 12, 36);
+        lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_style_pad_column(row, 6, 0);
+        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+        int btn_w = count > 0 ? std::min(102, (kScreenW - 18 - (count - 1) * 6) / count) : 90;
+        for (int i = 0; i < count; ++i) {
+            const auto &act = active_ask_.actions[static_cast<size_t>(i)];
+            bool sel = (i == approval_action_index_);
+            bool is_deny = (act.id == "deny" || act.id == "decline");
+            uint32_t accent = is_deny ? kColErr : kColAccent;
+
+            lv_obj_t *btn = lv_obj_create(row);
+            reset_box_style(btn);
+            lv_obj_set_size(btn, btn_w, 28);
+            lv_obj_set_style_radius(btn, 5, 0);
+            lv_obj_set_style_bg_color(btn, lv_color_hex(sel ? accent : kColSurface), 0);
+            lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(btn, 1, 0);
+            lv_obj_set_style_border_color(btn, lv_color_hex(sel ? accent : kColBorder), 0);
+            lv_obj_remove_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
+
+            std::string txt = act.letter.empty() ? act.label : (act.letter + ". " + act.label);
+            lv_obj_t *bl = lv_label_create(btn);
+            lv_obj_set_size(bl, btn_w - 6, 19);
+            lv_label_set_long_mode(bl, LV_LABEL_LONG_DOT);
+            lv_obj_set_style_text_align(bl, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_center(bl);
+            lv_obj_set_style_text_font(bl, font_body(), 0);
+            lv_obj_set_style_text_color(bl, lv_color_hex(sel ? 0x141414 : kColText), 0);
+            lv_label_set_text(bl, txt.c_str());
+        }
     }
 
     QuickAction slots[5];
     slots[0] = {s.qa_back, false, true};
-    slots[2] = {s.qa_answer, true, count > 0};
+    slots[2] = {s.qa_confirm, true, count > 0};
     build_quick_bar(root, slots);
 }
 
@@ -1463,7 +1587,7 @@ void RakazoApp::build_approvals_screen(lv_obj_t *root) {
             bool sel = (i == approvals_index_);
             lv_obj_t *card = lv_obj_create(list);
             reset_box_style(card);
-            lv_obj_set_size(card, kScreenW - 12, 32);
+            lv_obj_set_size(card, kScreenW - 12, 38);
             lv_obj_set_style_bg_color(card, lv_color_hex(sel ? kColCardFocus : kColSurface), 0);
             lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
             lv_obj_set_style_border_width(card, 1, 0);
@@ -1481,12 +1605,11 @@ void RakazoApp::build_approvals_screen(lv_obj_t *root) {
             lv_label_set_text(nl, name.c_str());
 
             lv_obj_t *pl = lv_label_create(card);
-            lv_obj_set_pos(pl, 8, 16);
-            lv_obj_set_width(pl, 290);
-            lv_label_set_long_mode(pl, LV_LABEL_LONG_DOT);
-            lv_obj_set_style_text_font(pl, font_body(), 0);
+            lv_obj_set_pos(pl, 8, 20);
+            lv_obj_set_size(pl, 290, 18);
+            lv_obj_set_style_text_font(pl, font_quick(), 0);
             lv_obj_set_style_text_color(pl, lv_color_hex(kColText), 0);
-            lv_label_set_text(pl, r.prompt_snippet.empty() ? s.ask_title_default : r.prompt_snippet.c_str());
+            set_constant_marquee(pl, r.prompt_snippet.empty() ? s.ask_title_default : r.prompt_snippet.c_str(), font_quick());
 
             if (sel) focus = card;
         }
@@ -1525,7 +1648,7 @@ void RakazoApp::build_spaces_screen(lv_obj_t *root) {
 
         lv_obj_t *card = lv_obj_create(list);
         reset_box_style(card);
-        lv_obj_set_size(card, kScreenW - 12, 28);
+        lv_obj_set_size(card, kScreenW - 12, 30);
         lv_obj_set_style_bg_color(card, lv_color_hex(sel ? kColCardFocus : kColSurface), 0);
         lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
         lv_obj_set_style_border_width(card, 1, 0);
@@ -1541,8 +1664,8 @@ void RakazoApp::build_spaces_screen(lv_obj_t *root) {
             }
         }
         lv_obj_t *nl = lv_label_create(card);
-        lv_obj_set_pos(nl, 6, 6);
         lv_obj_set_width(nl, 210);
+        lv_obj_align(nl, LV_ALIGN_LEFT_MID, 6, 0);
         lv_label_set_long_mode(nl, LV_LABEL_LONG_DOT);
         lv_obj_set_style_text_font(nl, font_body(), 0);
         lv_obj_set_style_text_color(nl, lv_color_hex(active ? kColAccent : kColText), 0);
@@ -1610,7 +1733,7 @@ void RakazoApp::build_routines_screen(lv_obj_t *root) {
 
             lv_obj_t *card = lv_obj_create(list);
             reset_box_style(card);
-            lv_obj_set_size(card, kScreenW - 12, 32);
+            lv_obj_set_size(card, kScreenW - 12, 38);
             lv_obj_set_style_bg_color(card, lv_color_hex(sel ? kColCardFocus : kColSurface), 0);
             lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
             lv_obj_set_style_border_width(card, 1, 0);
@@ -1620,20 +1743,20 @@ void RakazoApp::build_routines_screen(lv_obj_t *root) {
 
             lv_obj_t *nl = lv_label_create(card);
             lv_obj_set_pos(nl, 8, 2);
-            lv_obj_set_width(nl, 244);
+            lv_obj_set_width(nl, 240);
             lv_label_set_long_mode(nl, LV_LABEL_LONG_DOT);
             lv_obj_set_style_text_font(nl, font_body(), 0);
             lv_obj_set_style_text_color(nl, lv_color_hex(kColText), 0);
             lv_label_set_text(nl, r.name.c_str());
 
             lv_obj_t *st = lv_label_create(card);
-            lv_obj_align(st, LV_ALIGN_TOP_RIGHT, -6, 2);
-            lv_obj_set_style_text_font(st, font_body(), 0);
+            lv_obj_align(st, LV_ALIGN_TOP_RIGHT, -6, 3);
+            lv_obj_set_style_text_font(st, font_quick(), 0);
             lv_obj_set_style_text_color(st, lv_color_hex(r.active ? kColOk : kColFaint), 0);
             lv_label_set_text(st, r.active ? s.badge_active : s.badge_paused);
 
             lv_obj_t *cl = lv_label_create(card);
-            lv_obj_set_pos(cl, 8, 16);
+            lv_obj_set_pos(cl, 8, 20);
             lv_obj_set_width(cl, 290);
             lv_label_set_long_mode(cl, LV_LABEL_LONG_DOT);
             lv_obj_set_style_text_font(cl, font_mono(), 0);
@@ -1690,15 +1813,34 @@ void RakazoApp::build_settings_screen(lv_obj_t *root) {
         }
     }
 
+    std::string skill_summary = s.val_off;
+    bool skill_accent = false;
+    if (cfg.sync_camera_skill) {
+        if (snap_.camera_skill_status == "synced") {
+            skill_summary = std::string(s.skill_synced) + " " + snap_.camera_skill_version;
+            skill_accent = true;
+        } else if (snap_.camera_skill_status == "syncing") {
+            skill_summary = s.skill_syncing;
+        } else if (snap_.camera_skill_status == "error" && !snap_.camera_skill_error.empty()) {
+            skill_summary = snap_.camera_skill_error;
+        } else {
+            skill_summary = std::string(s.skill_local) + " " + snap_.camera_skill_version;
+            skill_accent = true;
+        }
+    }
+
     struct Row { std::string key; std::string val; bool mono; bool danger; bool accent_val; };
     std::vector<Row> rows = {
         {s.set_computer_status, pc_summary, false, false, snap_.device_bridge_connected},
         {s.set_auto_computer, cfg.auto_allow_computer ? s.val_on : s.val_off, false, false, cfg.auto_allow_computer},
+        {s.set_camera_skill, skill_summary, false, false, skill_accent},
         {s.set_stream_replies, cfg.stream_replies ? s.val_on : s.val_off, false, false, cfg.stream_replies},
         {s.set_show_tools, cfg.show_tool_activity ? s.val_on : s.val_off, false, false, cfg.show_tool_activity},
         {s.set_load_images, cfg.load_remote_images ? s.val_on : s.val_off, false, false, cfg.load_remote_images},
         {s.set_voice_status, voice_summary, true, false, false},
         {s.set_auto_speak, cfg.auto_speak ? s.val_on : s.val_off, false, false, cfg.auto_speak},
+        {s.set_vad_auto_stop, cfg.voice_vad_auto_stop ? s.val_on : s.val_off, false, false, cfg.voice_vad_auto_stop},
+        {s.set_voice_continuous, cfg.voice_continuous ? s.val_on : s.val_off, false, false, cfg.voice_continuous},
         {s.set_mic_source, cfg.mic_source == "DMIC" ? "DMIC" : "AMIC", true, false, false},
         {s.set_language, language_display_name(cfg.language, ui_lang_), false, false, false},
         {s.set_auto_read, cfg.auto_mark_read ? s.val_on : s.val_off, false, false, false},
@@ -1715,7 +1857,7 @@ void RakazoApp::build_settings_screen(lv_obj_t *root) {
         bool sel = (i == settings_index_);
         lv_obj_t *card = lv_obj_create(list);
         reset_box_style(card);
-        lv_obj_set_size(card, kScreenW - 12, 24);
+        lv_obj_set_size(card, kScreenW - 12, 27);
         lv_obj_set_style_bg_color(card, lv_color_hex(sel ? kColCardFocus : kColSurface), 0);
         lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
         lv_obj_set_style_border_width(card, 1, 0);
@@ -1724,18 +1866,18 @@ void RakazoApp::build_settings_screen(lv_obj_t *root) {
         lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
 
         lv_obj_t *kl = lv_label_create(card);
-        lv_obj_set_pos(kl, 6, 4);
+        lv_obj_align(kl, LV_ALIGN_LEFT_MID, 6, 0);
         lv_obj_set_style_text_font(kl, font_body(), 0);
         lv_obj_set_style_text_color(kl, lv_color_hex(rows[i].danger ? kColErr : kColText), 0);
         lv_label_set_text(kl, rows[i].key.c_str());
 
         if (!rows[i].val.empty()) {
             lv_obj_t *vl = lv_label_create(card);
-            lv_obj_set_width(vl, 175);
+            lv_obj_set_size(vl, 155, 19);
             lv_obj_align(vl, LV_ALIGN_RIGHT_MID, -6, 0);
             lv_label_set_long_mode(vl, LV_LABEL_LONG_DOT);
             lv_obj_set_style_text_align(vl, LV_TEXT_ALIGN_RIGHT, 0);
-            lv_obj_set_style_text_font(vl, rows[i].mono ? font_mono() : font_body(), 0);
+            lv_obj_set_style_text_font(vl, rows[i].mono ? font_mono() : font_quick(), 0);
             lv_obj_set_style_text_color(vl, lv_color_hex(rows[i].accent_val ? kColOk : kColMuted), 0);
             lv_label_set_text(vl, rows[i].val.c_str());
         }
@@ -2215,7 +2357,7 @@ void RakazoApp::handle_approval_modal_key(const struct key_item &item) {
         switch_screen(Screen::Chat);
         return;
     }
-    if ((is_enter_key(item) || slot == 2) && count > 0) {
+    if ((is_enter_key(item) || item.key_code == KEY_SPACE || slot == 2) && count > 0) {
         const auto &act = active_ask_.actions[static_cast<size_t>(approval_action_index_)];
         client_.answer_ask(active_ask_, act.id);
         switch_screen(Screen::Chat);
@@ -2301,7 +2443,7 @@ void RakazoApp::handle_routines_key(const struct key_item &item) {
 }
 
 void RakazoApp::handle_settings_key(const struct key_item &item) {
-    constexpr int kCount = 15;
+    constexpr int kCount = 18;
     if (is_nav_up(item)) {
         settings_index_ = (settings_index_ - 1 + kCount) % kCount;
         rebuild_screen();
@@ -2330,21 +2472,36 @@ void RakazoApp::handle_settings_key(const struct key_item &item) {
             client_.set_auto_allow_computer(!cfg.auto_allow_computer);
             rebuild_screen();
         } else if (settings_index_ == 2) {
-            client_.set_stream_replies(!cfg.stream_replies);
+            if (is_enter_key(item)) {
+                if (!cfg.sync_camera_skill) client_.set_sync_camera_skill(true);
+                else client_.sync_camera_skill_now(true);
+                show_toast(ui_strings(ui_lang_).skill_syncing, false, 2000);
+            } else {
+                client_.set_sync_camera_skill(!cfg.sync_camera_skill);
+            }
             rebuild_screen();
         } else if (settings_index_ == 3) {
-            client_.set_show_tool_activity(!cfg.show_tool_activity);
+            client_.set_stream_replies(!cfg.stream_replies);
             rebuild_screen();
         } else if (settings_index_ == 4) {
+            client_.set_show_tool_activity(!cfg.show_tool_activity);
+            rebuild_screen();
+        } else if (settings_index_ == 5) {
             client_.set_load_remote_images(!cfg.load_remote_images);
             rebuild_screen();
-        } else if (settings_index_ == 6) {
+        } else if (settings_index_ == 7) {
             client_.set_auto_speak(!cfg.auto_speak);
             rebuild_screen();
-        } else if (settings_index_ == 7) {
+        } else if (settings_index_ == 8) {
+            client_.set_voice_vad_auto_stop(!cfg.voice_vad_auto_stop);
+            rebuild_screen();
+        } else if (settings_index_ == 9) {
+            client_.set_voice_continuous(!cfg.voice_continuous);
+            rebuild_screen();
+        } else if (settings_index_ == 10) {
             client_.set_mic_source(cfg.mic_source == "DMIC" ? "AMIC" : "DMIC");
             rebuild_screen();
-        } else if (settings_index_ == 8) {
+        } else if (settings_index_ == 11) {
             static const char *kLangs[] = {"auto", "zh-CN", "en", "ja"};
             int idx = 0;
             for (int i = 0; i < 4; ++i) {
@@ -2356,13 +2513,13 @@ void RakazoApp::handle_settings_key(const struct key_item &item) {
             ui_lang_ = resolve_language(kLangs[next]);
             rebuild_fonts_for_lang(ui_lang_);
             rebuild_screen();
-        } else if (settings_index_ == 9) {
+        } else if (settings_index_ == 12) {
             client_.set_auto_mark_read(!cfg.auto_mark_read);
             rebuild_screen();
-        } else if (is_enter_key(item) && settings_index_ == 12) {
+        } else if (is_enter_key(item) && settings_index_ == 15) {
             client_.connect_saved();
             switch_screen(Screen::Roster);
-        } else if (is_enter_key(item) && settings_index_ == 13) {
+        } else if (is_enter_key(item) && settings_index_ == 16) {
             login_server_ = cfg.server_url;
             login_email_ = cfg.email;
             login_password_.clear();
@@ -2371,7 +2528,7 @@ void RakazoApp::handle_settings_key(const struct key_item &item) {
             login_return_screen_ = Screen::Settings;
             auto_opened_roster_ = true;
             switch_screen(Screen::Login);
-        } else if (is_enter_key(item) && settings_index_ == 14) {
+        } else if (is_enter_key(item) && settings_index_ == 17) {
             auto_opened_roster_ = false;
             client_.sign_out();
             switch_screen(Screen::Login);

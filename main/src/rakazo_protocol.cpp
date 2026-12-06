@@ -992,6 +992,8 @@ bool apply_thread_sse_event(ThreadView &view, const nlohmann::json &event, bool 
     }
     if (type == "thread.progress") {
         view.run_status = "running";
+        std::string rid = json_str(event, "runId");
+        if (!rid.empty()) view.run_id = rid;
         bool reset = json_bool(payload, "reset", false);
         bool activity = json_bool(payload, "activity", false);
         std::string delta = json_str(payload, "delta");
@@ -1269,8 +1271,609 @@ bool parse_voice_prepare(const nlohmann::json &data, bool &out_ready, std::vecto
     return true;
 }
 
+namespace {
+
+size_t utf8_char_count(const std::string &s) {
+    size_t n = 0;
+    for (unsigned char c : s) {
+        if ((c & 0xC0u) != 0x80u) ++n;
+    }
+    return n;
+}
+
+bool ends_with_str(const std::string &s, const char *suffix) {
+    size_t slen = std::strlen(suffix);
+    return s.size() >= slen && s.compare(s.size() - slen, slen, suffix) == 0;
+}
+
+bool starts_with_non_ascii(const std::string &s) {
+    return !s.empty() && (static_cast<unsigned char>(s.front()) >= 0x80u);
+}
+
+bool ends_with_non_ascii(const std::string &s) {
+    return !s.empty() && (static_cast<unsigned char>(s.back()) >= 0x80u);
+}
+
+bool is_latin_abbrev(const std::string &line, size_t dot_pos) {
+    if (dot_pos == 0) return false;
+    char prev = line[dot_pos - 1];
+    if (std::isdigit(static_cast<unsigned char>(prev)) || prev == '.') return true;
+    size_t ws = dot_pos;
+    while (ws > 0 && (std::isalpha(static_cast<unsigned char>(line[ws - 1])) || line[ws - 1] == '.')) {
+        --ws;
+    }
+    std::string w;
+    for (size_t i = ws; i < dot_pos; ++i) {
+        w.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(line[i]))));
+    }
+    static const char *kAbbrevs[] = {
+        "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc",
+        "eg", "ie", "e.g", "i.e", "approx", "no", "vol", "fig", "inc", "ltd", "co"
+    };
+    for (const char *ab : kAbbrevs) {
+        if (w == ab) return true;
+    }
+    return false;
+}
+
+bool is_cjk_sentence_end(const std::string &line, size_t i, size_t &adv) {
+    static const char *kEnds[] = {"。", "！", "？", "｡", "…"};
+    for (const char *p : kEnds) {
+        size_t l = std::strlen(p);
+        if (i + l <= line.size() && line.compare(i, l, p) == 0) {
+            adv = l;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_clause_delim(const std::string &line, size_t i, size_t &adv) {
+    static const char *kDelims[] = {"，", "；", "：", "、"};
+    for (const char *p : kDelims) {
+        size_t l = std::strlen(p);
+        if (i + l <= line.size() && line.compare(i, l, p) == 0) {
+            adv = l;
+            return true;
+        }
+    }
+    if (i < line.size() && (line[i] == ',' || line[i] == ';' || line[i] == ':')) {
+        bool prev_digit = (i > 0 && std::isdigit(static_cast<unsigned char>(line[i - 1])));
+        bool at_end = (i + 1 >= line.size());
+        if (at_end) {
+            if (prev_digit) return false;
+            adv = 1;
+            return true;
+        }
+        unsigned char next = static_cast<unsigned char>(line[i + 1]);
+        if (prev_digit && std::isdigit(next)) return false;
+        if (std::isspace(next) || next >= 0x80u) {
+            adv = 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_closing_quote(const std::string &line, size_t i, size_t &adv) {
+    if (i < line.size() && (line[i] == '"' || line[i] == '\'' || line[i] == ')' || line[i] == ']')) {
+        adv = 1;
+        return true;
+    }
+    static const char *kClose[] = {"”", "’", "」", "』", "）", "》", "】"};
+    for (const char *p : kClose) {
+        size_t l = std::strlen(p);
+        if (i + l <= line.size() && line.compare(i, l, p) == 0) {
+            adv = l;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string strip_trailing_closing_quotes(std::string s) {
+    static const char *kClose[] = {"”", "’", "」", "』", "）", "》", "】", "\"", "'", ")", "]"};
+    bool stripped = true;
+    while (stripped && !s.empty()) {
+        stripped = false;
+        for (const char *p : kClose) {
+            size_t l = std::strlen(p);
+            if (s.size() >= l && s.compare(s.size() - l, l, p) == 0) {
+                s.erase(s.size() - l);
+                stripped = true;
+                break;
+            }
+        }
+    }
+    return s;
+}
+
+std::vector<std::string> split_long_utterance(const std::string &text, size_t max_chars) {
+    std::vector<std::string> out;
+    std::string rest = trim(text);
+    while (utf8_char_count(rest) > max_chars) {
+        // Walk up to max_chars UTF-8 codepoints, remembering last clause/space break
+        size_t pos = 0;
+        size_t chars = 0;
+        size_t last_break = 0;
+        size_t break_chars = 0;
+        while (pos < rest.size() && chars < max_chars) {
+            size_t adv = 0;
+            if (is_clause_delim(rest, pos, adv)) {
+                last_break = pos + adv;
+                break_chars = chars + 1;
+                pos += adv;
+                chars++;
+                continue;
+            }
+            unsigned char c = static_cast<unsigned char>(rest[pos]);
+            size_t step = (c < 0x80u) ? 1u : ((c & 0xE0u) == 0xC0u ? 2u : ((c & 0xF0u) == 0xE0u ? 3u : 4u));
+            if (pos + step > rest.size()) step = rest.size() - pos;
+            if (c == ' ') {
+                last_break = pos + 1;
+                break_chars = chars + 1;
+            }
+            pos += step;
+            chars++;
+        }
+        size_t cut = (last_break > 0 && break_chars >= max_chars / 3u) ? last_break : pos;
+        std::string head = trim(rest.substr(0, cut));
+        if (!head.empty()) out.push_back(std::move(head));
+        rest = trim(rest.substr(cut));
+    }
+    if (!rest.empty()) out.push_back(std::move(rest));
+    return out;
+}
+
+}  // namespace
+
+std::string speakable_text(const std::string &raw) {
+    if (raw.empty()) return {};
+    std::string out;
+    out.reserve(raw.size());
+    std::istringstream iss(raw);
+    std::string line;
+    bool in_fence = false;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::string tr = trim(line);
+        if (tr.rfind("```", 0) == 0 || tr.rfind("~~~", 0) == 0) {
+            in_fence = !in_fence;
+            continue;
+        }
+        if (in_fence || tr.empty()) continue;
+
+        // Skip markdown table divider lines like |---|---|
+        bool table_sep = (tr.find('|') != std::string::npos);
+        if (table_sep) {
+            for (char ch : tr) {
+                if (ch != '|' && ch != '-' && ch != ':' && !std::isspace(static_cast<unsigned char>(ch))) {
+                    table_sep = false;
+                    break;
+                }
+            }
+            if (table_sep) continue;
+        }
+
+        // Strip headings / list bullets / blockquotes
+        size_t i = 0;
+        while (i < tr.size() && tr[i] == '#') ++i;
+        if (i > 0 && i <= 6 && i < tr.size() && tr[i] == ' ') tr = trim(tr.substr(i + 1));
+        if (tr.rfind("- ", 0) == 0 || tr.rfind("* ", 0) == 0 || tr.rfind("+ ", 0) == 0) {
+            tr = trim(tr.substr(2));
+        } else if (tr.rfind("> ", 0) == 0) {
+            tr = trim(tr.substr(2));
+        } else {
+            size_t d = 0;
+            while (d < tr.size() && std::isdigit(static_cast<unsigned char>(tr[d]))) ++d;
+            if (d > 0 && d + 1 < tr.size() && (tr[d] == '.' || tr[d] == ')') && tr[d + 1] == ' ') {
+                tr = trim(tr.substr(d + 2));
+            }
+        }
+
+        // Clean inline markdown: strip ![alt](url), keep [label](url) label, strip raw URLs, **, __, ~~, backticks
+        std::string cleaned;
+        cleaned.reserve(tr.size());
+        for (size_t k = 0; k < tr.size(); ++k) {
+            if (tr[k] == '!' && k + 1 < tr.size() && tr[k + 1] == '[') {
+                size_t cb = tr.find(']', k + 2);
+                if (cb != std::string::npos && cb + 1 < tr.size() && tr[cb + 1] == '(') {
+                    size_t cp = tr.find(')', cb + 2);
+                    if (cp != std::string::npos) {
+                        cleaned.push_back(' ');
+                        k = cp;
+                        continue;
+                    }
+                }
+            }
+            if (tr[k] == '[') {
+                size_t cb = tr.find(']', k + 1);
+                if (cb != std::string::npos && cb + 1 < tr.size() && tr[cb + 1] == '(') {
+                    size_t cp = tr.find(')', cb + 2);
+                    if (cp != std::string::npos) {
+                        cleaned.append(tr, k + 1, cb - k - 1);
+                        k = cp;
+                        continue;
+                    }
+                }
+            }
+            if (tr.compare(k, 7, "http://") == 0 || tr.compare(k, 8, "https://") == 0) {
+                while (k < tr.size() && !std::isspace(static_cast<unsigned char>(tr[k])) && tr[k] != '>' && tr[k] != ')') {
+                    ++k;
+                }
+                if (k < tr.size() && tr[k] != '>') --k;
+                cleaned.push_back(' ');
+                continue;
+            }
+            if (tr[k] == '`') {
+                size_t end_bt = tr.find('`', k + 1);
+                if (end_bt != std::string::npos) {
+                    size_t inner_len = end_bt - k - 1;
+                    if (inner_len <= 40) {
+                        cleaned.append(tr, k + 1, inner_len);
+                    } else {
+                        cleaned.push_back(' ');
+                    }
+                    k = end_bt;
+                    continue;
+                }
+            }
+            if (k + 1 < tr.size() &&
+                ((tr[k] == '*' && tr[k + 1] == '*') ||
+                 (tr[k] == '_' && tr[k + 1] == '_') ||
+                 (tr[k] == '~' && tr[k + 1] == '~'))) {
+                ++k;
+                continue;
+            }
+            cleaned.push_back(tr[k]);
+        }
+
+        // Collapse spaces within the line
+        std::string collapsed;
+        collapsed.reserve(cleaned.size());
+        bool prev_sp = false;
+        for (char ch : cleaned) {
+            if (ch == ' ' || ch == '\t') {
+                if (!prev_sp && !collapsed.empty()) collapsed.push_back(' ');
+                prev_sp = true;
+            } else {
+                collapsed.push_back(ch);
+                prev_sp = false;
+            }
+        }
+        collapsed = trim(collapsed);
+        if (!collapsed.empty()) {
+            if (!out.empty()) out.push_back('\n');
+            out += collapsed;
+        }
+    }
+    return trim(out);
+}
+
+std::string sentence_key(const std::string &sentence) {
+    std::string key;
+    key.reserve(sentence.size());
+    for (size_t i = 0; i < sentence.size();) {
+        unsigned char c = static_cast<unsigned char>(sentence[i]);
+        if (c < 0x80u) {
+            if (std::isalnum(c)) {
+                key.push_back(static_cast<char>(std::tolower(c)));
+            }
+            ++i;
+        } else {
+            size_t step = ((c & 0xE0u) == 0xC0u) ? 2u : (((c & 0xF0u) == 0xE0u) ? 3u : 4u);
+            if (i + step > sentence.size()) step = sentence.size() - i;
+            // Skip common UTF-8 CJK punctuation (U+3000..U+303F and U+FF00..U+FFEF)
+            bool skip = false;
+            if (step == 3u) {
+                uint32_t cp = ((c & 0x0Fu) << 12) |
+                              ((static_cast<unsigned char>(sentence[i + 1]) & 0x3Fu) << 6) |
+                              (static_cast<unsigned char>(sentence[i + 2]) & 0x3Fu);
+                if ((cp >= 0x2000u && cp <= 0x206Fu) ||
+                    (cp >= 0x3000u && cp <= 0x303Fu) ||
+                    (cp >= 0xFF00u && cp <= 0xFF0Fu) ||
+                    (cp >= 0xFF1Au && cp <= 0xFF20u) ||
+                    (cp >= 0xFF3Bu && cp <= 0xFF40u) ||
+                    (cp >= 0xFF5Bu && cp <= 0xFF65u)) {
+                    skip = true;
+                }
+            }
+            if (!skip) key.append(sentence, i, step);
+            i += step;
+        }
+    }
+    return key;
+}
+
+std::vector<std::string> split_sentences(const std::string &raw, bool allow_first_clause) {
+    std::string cleaned = speakable_text(raw);
+    std::vector<std::string> pieces;
+    if (cleaned.empty()) return pieces;
+
+    std::istringstream iss(cleaned);
+    std::string line;
+    while (std::getline(iss, line)) {
+        line = trim(line);
+        if (line.empty()) continue;
+        size_t start = 0;
+        size_t i = 0;
+        while (i < line.size()) {
+            size_t adv = 0;
+            bool boundary = false;
+            if (is_cjk_sentence_end(line, i, adv)) {
+                while (i < line.size() && is_cjk_sentence_end(line, i, adv)) i += adv;
+                size_t qadv = 0;
+                while (i < line.size() && is_closing_quote(line, i, qadv)) i += qadv;
+                boundary = true;
+            } else if (line[i] == '.' || line[i] == '!' || line[i] == '?') {
+                bool is_dot = (line[i] == '.');
+                size_t end_p = i + 1;
+                if (!is_dot) {
+                    while (end_p < line.size() && (line[end_p] == '!' || line[end_p] == '?')) ++end_p;
+                }
+                size_t qadv = 0;
+                while (end_p < line.size() && is_closing_quote(line, end_p, qadv)) end_p += qadv;
+                bool followed_ok = (end_p >= line.size() ||
+                                    std::isspace(static_cast<unsigned char>(line[end_p])) ||
+                                    static_cast<unsigned char>(line[end_p]) >= 0x80u);
+                if (followed_ok && (!is_dot || !is_latin_abbrev(line, i))) {
+                    i = end_p;
+                    boundary = true;
+                } else {
+                    ++i;
+                }
+            } else {
+                unsigned char c = static_cast<unsigned char>(line[i]);
+                size_t step = (c < 0x80u) ? 1u : ((c & 0xE0u) == 0xC0u ? 2u : ((c & 0xF0u) == 0xE0u ? 3u : 4u));
+                i += std::min(step, line.size() - i);
+            }
+            if (boundary) {
+                std::string seg = trim(line.substr(start, i - start));
+                if (!seg.empty() && !sentence_key(seg).empty()) {
+                    pieces.push_back(std::move(seg));
+                }
+                while (i < line.size() && std::isspace(static_cast<unsigned char>(line[i]))) ++i;
+                start = i;
+            }
+        }
+        if (start < line.size()) {
+            std::string seg = trim(line.substr(start));
+            if (!seg.empty() && !sentence_key(seg).empty()) {
+                pieces.push_back(std::move(seg));
+            }
+        }
+    }
+
+    if (allow_first_clause && pieces.size() == 1u && utf8_char_count(pieces[0]) >= 10u) {
+        const std::string &first = pieces[0];
+        size_t pos = 0;
+        size_t chars = 0;
+        while (pos < first.size()) {
+            size_t adv = 0;
+            if (chars >= 6u && is_clause_delim(first, pos, adv)) {
+                std::string head = trim(first.substr(0, pos + adv));
+                std::string tail = trim(first.substr(pos + adv));
+                if (!sentence_key(head).empty()) {
+                    std::vector<std::string> res;
+                    res.push_back(std::move(head));
+                    if (!sentence_key(tail).empty()) res.push_back(std::move(tail));
+                    return res;
+                }
+                break;
+            }
+            unsigned char c = static_cast<unsigned char>(first[pos]);
+            size_t step = (c < 0x80u) ? 1u : ((c & 0xE0u) == 0xC0u ? 2u : ((c & 0xF0u) == 0xE0u ? 3u : 4u));
+            pos += std::min(step, first.size() - pos);
+            chars++;
+        }
+    }
+    return pieces;
+}
+
+std::vector<std::string> split_utterances(const std::string &raw, size_t min_chars, size_t max_chars) {
+    auto rough = split_sentences(raw, false);
+    std::vector<std::string> out;
+    for (const auto &piece : rough) {
+        std::vector<std::string> parts =
+            (utf8_char_count(piece) <= max_chars) ? std::vector<std::string>{piece}
+                                                  : split_long_utterance(piece, max_chars);
+        for (size_t idx = 0; idx < parts.size(); ++idx) {
+            const std::string &part = parts[idx];
+            if (idx == 0 && !out.empty() &&
+                (utf8_char_count(out.back()) < min_chars || utf8_char_count(part) < min_chars) &&
+                utf8_char_count(out.back()) + 1u + utf8_char_count(part) <= max_chars) {
+                bool no_sp = ends_with_non_ascii(out.back()) || starts_with_non_ascii(part);
+                out.back() += (no_sp ? "" : " ") + part;
+            } else {
+                out.push_back(part);
+            }
+        }
+    }
+    return out;
+}
+
+void StreamingReplySpeaker::reset() {
+    run_id_.clear();
+    said_keys_.clear();
+    said_chars_ = 0;
+    held_ = false;
+    first_emitted_ = false;
+    first_clause_text_.clear();
+}
+
+void StreamingReplySpeaker::seal() {
+    held_ = true;
+}
+
+void StreamingReplySpeaker::ensure_run(const std::string &run_id) {
+    std::string key = run_id.empty() ? "__live__" : run_id;
+    if (run_id_ != key) {
+        run_id_ = key;
+        said_keys_.clear();
+        said_chars_ = 0;
+        held_ = false;
+        first_emitted_ = false;
+        first_clause_text_.clear();
+    }
+}
+
+std::vector<std::string> StreamingReplySpeaker::apply_first_clause_split(
+    const std::vector<std::string> &sentences, const std::string &clause) {
+    if (clause.empty() || sentences.empty()) return sentences;
+    const std::string &s0 = sentences[0];
+    if (s0.size() > clause.size() && s0.compare(0, clause.size(), clause) == 0) {
+        std::string rem = trim(s0.substr(clause.size()));
+        std::vector<std::string> out;
+        out.push_back(clause);
+        if (!sentence_key(rem).empty()) out.push_back(std::move(rem));
+        for (size_t i = 1; i < sentences.size(); ++i) out.push_back(sentences[i]);
+        return out;
+    }
+    return sentences;
+}
+
+size_t StreamingReplySpeaker::agreed_prefix(const std::vector<std::string> &keys,
+                                            const std::vector<std::string> &said) {
+    size_t n = 0;
+    size_t limit = std::min(keys.size(), said.size());
+    while (n < limit && keys[n] == said[n]) ++n;
+    return n;
+}
+
+std::vector<std::string> StreamingReplySpeaker::take_streaming(const std::string &run_id,
+                                                               const std::string &live_text) {
+    ensure_run(run_id);
+    std::vector<std::string> fresh;
+    if (held_ || live_text.empty()) return fresh;
+
+    // Never emit while inside an unclosed ``` code fence
+    size_t fence_cnt = 0;
+    size_t pos = 0;
+    while ((pos = live_text.find("```", pos)) != std::string::npos) {
+        fence_cnt++;
+        pos += 3;
+    }
+    if ((fence_cnt % 2u) == 1u) return fresh;
+
+    std::string stripped = live_text;
+    while (!stripped.empty() && (stripped.back() == ' ' || stripped.back() == '\t' || stripped.back() == '\r')) {
+        stripped.pop_back();
+    }
+    std::string base = strip_trailing_closing_quotes(stripped);
+    bool ends_hard = !stripped.empty() && (stripped.back() == '\n');
+    if (!ends_hard && !base.empty()) {
+        if (base.back() == '!' || base.back() == '?' ||
+            ends_with_str(base, "。") || ends_with_str(base, "！") ||
+            ends_with_str(base, "？") || ends_with_str(base, "｡") ||
+            ends_with_str(base, "…")) {
+            ends_hard = true;
+        } else if (base.back() == '.' && !is_latin_abbrev(base, base.size() - 1u)) {
+            ends_hard = true;
+        }
+    }
+    bool allow_clause = !first_emitted_ && !ends_hard;
+    auto all_sents = split_sentences(live_text, allow_clause);
+    if (all_sents.empty()) return fresh;
+    if (!first_clause_text_.empty()) {
+        all_sents = apply_first_clause_split(all_sents, first_clause_text_);
+    }
+
+    bool ends_clause_delim = false;
+    if (!stripped.empty()) {
+        if (ends_with_str(stripped, "，") || ends_with_str(stripped, "；") ||
+            ends_with_str(stripped, "：") || ends_with_str(stripped, "、")) {
+            ends_clause_delim = true;
+        } else if (stripped.back() == ',' || stripped.back() == ';' || stripped.back() == ':') {
+            bool prev_digit = (stripped.size() >= 2u &&
+                               std::isdigit(static_cast<unsigned char>(stripped[stripped.size() - 2u])));
+            ends_clause_delim = !prev_digit;
+        }
+    }
+    bool ends_first_clause = allow_clause && all_sents.size() == 1u &&
+                             utf8_char_count(all_sents[0]) >= 10u && ends_clause_delim;
+    size_t settled_count = (ends_hard || ends_first_clause) ? all_sents.size() : (all_sents.size() - 1u);
+    if (settled_count == 0) return fresh;
+
+    bool used_clause = allow_clause &&
+                       (ends_first_clause ||
+                        (all_sents.size() == 2u &&
+                         (ends_with_str(all_sents[0], "，") || ends_with_str(all_sents[0], "；") ||
+                          ends_with_str(all_sents[0], "：") || ends_with_str(all_sents[0], "、") ||
+                          all_sents[0].back() == ',' || all_sents[0].back() == ';' ||
+                          all_sents[0].back() == ':')));
+
+    std::vector<std::string> keys;
+    keys.reserve(settled_count);
+    for (size_t i = 0; i < settled_count; ++i) keys.push_back(sentence_key(all_sents[i]));
+
+    size_t kept = agreed_prefix(keys, said_keys_);
+    if (kept < said_keys_.size() && kept < keys.size()) {
+        said_keys_.resize(kept);
+    }
+    for (size_t i = said_keys_.size(); i < settled_count; ++i) {
+        size_t slen = utf8_char_count(all_sents[i]);
+        if (said_chars_ + slen > max_stream_chars_) {
+            held_ = true;
+            break;
+        }
+        said_chars_ += slen;
+        said_keys_.push_back(keys[i]);
+        if (!first_emitted_ && used_clause && fresh.empty()) {
+            first_clause_text_ = all_sents[i];
+        }
+        first_emitted_ = true;
+        fresh.push_back(all_sents[i]);
+    }
+    return fresh;
+}
+
+std::vector<std::string> StreamingReplySpeaker::take_final(const std::string &run_id,
+                                                           const std::string &final_text) {
+    std::string key = run_id.empty() ? "__live__" : run_id;
+    bool same_run = (run_id_ == key) && !said_keys_.empty();
+    bool was_held = held_ && (run_id_ == key);
+    std::vector<std::string> said = same_run ? said_keys_ : std::vector<std::string>{};
+    std::string first_clause = same_run ? first_clause_text_ : std::string{};
+    reset();
+
+    if ((was_held && same_run) || final_text.empty()) return {};
+    if (said.empty()) return split_utterances(final_text);
+
+    auto sentences = apply_first_clause_split(split_sentences(final_text, false), first_clause);
+    if (sentences.empty()) return {};
+    std::vector<std::string> keys;
+    keys.reserve(sentences.size());
+    for (const auto &s : sentences) keys.push_back(sentence_key(s));
+
+    size_t idx = 0;
+    size_t matched = 0;
+    while (idx < keys.size() && matched < said.size()) {
+        const std::string &k = keys[idx];
+        const std::string &sk = said[matched];
+        if (k == sk ||
+            (k.size() >= sk.size() && k.compare(0, sk.size(), sk) == 0) ||
+            (sk.size() >= k.size() && sk.compare(0, k.size(), k) == 0)) {
+            ++idx;
+            ++matched;
+        } else if (idx + 1 < keys.size() && keys[idx + 1] == sk) {
+            ++idx;
+        } else if (matched + 1 < said.size() && k == said[matched + 1]) {
+            ++matched;
+        } else {
+            break;
+        }
+    }
+    if (idx >= sentences.size()) return {};
+    std::string joined;
+    for (size_t i = idx; i < sentences.size(); ++i) {
+        if (!joined.empty()) joined.push_back(' ');
+        joined += sentences[i];
+    }
+    return split_utterances(joined);
+}
+
 std::string extract_speakable_text(const ChatMessage &msg) {
-    std::string out = trim(format_markdown_compact(msg.text, true));
+    std::string out = speakable_text(msg.text);
     if (out.empty()) {
         for (const auto &cl : msg.card_lines) {
             std::string line = cl.key.empty() ? cl.value : (cl.key + ": " + cl.value);

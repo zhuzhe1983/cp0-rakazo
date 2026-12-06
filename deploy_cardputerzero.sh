@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-HOST="${1:-${CARDPUTER_ZERO_HOST:-cardputerzero.local}}"
+HOST="${1:-${CARDPUTER_ZERO_HOST:-192.168.199.179}}"
 SSH_USER="${2:-${CARDPUTER_ZERO_USER:-pi}}"
 TARGET="${SSH_USER}@${HOST}"
 REMOTE_DIR="/tmp/cardputerzero-rakazo-deploy"
@@ -46,24 +46,36 @@ fi
 LOCAL_SHA="$(shasum -a 256 dist/M5CardputerZero-Rakazo | awk '{print $1}')"
 BACKUP_TAG="rakazo-backup-$(date +%Y%m%d-%H%M%S)"
 
-"${SSH_CMD[@]}" "${TARGET}" "rm -rf '${REMOTE_DIR}' && mkdir -p '${REMOTE_DIR}/bin' '${REMOTE_DIR}/applications' '${REMOTE_DIR}/share/images'"
-rsync -az -e "${RSYNC_RSH}" dist/M5CardputerZero-Rakazo "${TARGET}:${REMOTE_DIR}/bin/"
+"${SSH_CMD[@]}" "${TARGET}" "rm -rf '${REMOTE_DIR}' && mkdir -p '${REMOTE_DIR}/bin' '${REMOTE_DIR}/applications' '${REMOTE_DIR}/share/images' '${REMOTE_DIR}/share/rakazo/skills/kandao-focus/scripts' '${REMOTE_DIR}/share/rakazo/skills/kandao-focus/references' '${REMOTE_DIR}/udev'"
+rsync -az -e "${RSYNC_RSH}" dist/M5CardputerZero-Rakazo scripts/rakazo-kandao-focus "${TARGET}:${REMOTE_DIR}/bin/"
 rsync -az -e "${RSYNC_RSH}" applications/rakazo.desktop "${TARGET}:${REMOTE_DIR}/applications/"
 rsync -az -e "${RSYNC_RSH}" share/images/rakazo.png "${TARGET}:${REMOTE_DIR}/share/images/"
+rsync -az -e "${RSYNC_RSH}" share/skills/kandao-focus/ "${TARGET}:${REMOTE_DIR}/share/rakazo/skills/kandao-focus/"
+rsync -az -e "${RSYNC_RSH}" packaging/99-rakazo-kandao-focus.rules "${TARGET}:${REMOTE_DIR}/udev/"
 
 "${SSH_CMD[@]}" "${TARGET}" "set -e
 ${REMOTE_SUDO_FUNC}
 BACKUP_DIR=\"/home/${SSH_USER}/backups/${BACKUP_TAG}\"
 mkdir -p \"\$BACKUP_DIR\"
-for f in /usr/share/APPLaunch/bin/M5CardputerZero-Rakazo /usr/share/APPLaunch/applications/rakazo.desktop /usr/share/APPLaunch/share/images/rakazo.png; do
+for f in /usr/share/APPLaunch/bin/M5CardputerZero-Rakazo /usr/share/APPLaunch/bin/rakazo-kandao-focus /usr/share/APPLaunch/applications/rakazo.desktop /usr/share/APPLaunch/share/images/rakazo.png /usr/lib/udev/rules.d/99-rakazo-kandao-focus.rules; do
   if [ -f \"\$f\" ]; then
     cp -a \"\$f\" \"\$BACKUP_DIR/\"
   fi
 done
-run_sudo mkdir -p /usr/share/APPLaunch/bin /usr/share/APPLaunch/applications /usr/share/APPLaunch/share/images
+if [ -d /usr/share/APPLaunch/share/rakazo/skills ]; then
+  cp -a /usr/share/APPLaunch/share/rakazo/skills \"\$BACKUP_DIR/\"
+fi
+run_sudo mkdir -p /usr/share/APPLaunch/bin /usr/share/APPLaunch/applications /usr/share/APPLaunch/share/images /usr/share/APPLaunch/share/rakazo/skills/kandao-focus/scripts /usr/share/APPLaunch/share/rakazo/skills/kandao-focus/references /usr/lib/udev/rules.d
 run_sudo install -m 0755 '${REMOTE_DIR}/bin/M5CardputerZero-Rakazo' /usr/share/APPLaunch/bin/M5CardputerZero-Rakazo
+run_sudo install -m 0755 '${REMOTE_DIR}/bin/rakazo-kandao-focus' /usr/share/APPLaunch/bin/rakazo-kandao-focus
 run_sudo install -m 0644 '${REMOTE_DIR}/applications/rakazo.desktop' /usr/share/APPLaunch/applications/rakazo.desktop
 run_sudo install -m 0644 '${REMOTE_DIR}/share/images/rakazo.png' /usr/share/APPLaunch/share/images/rakazo.png
+run_sudo install -m 0644 '${REMOTE_DIR}/share/rakazo/skills/kandao-focus/SKILL.md' /usr/share/APPLaunch/share/rakazo/skills/kandao-focus/SKILL.md
+run_sudo install -m 0755 '${REMOTE_DIR}/share/rakazo/skills/kandao-focus/scripts/kandao_focus_ctl.py' /usr/share/APPLaunch/share/rakazo/skills/kandao-focus/scripts/kandao_focus_ctl.py
+run_sudo install -m 0644 '${REMOTE_DIR}/share/rakazo/skills/kandao-focus/references/protocol.md' /usr/share/APPLaunch/share/rakazo/skills/kandao-focus/references/protocol.md
+run_sudo install -m 0644 '${REMOTE_DIR}/udev/99-rakazo-kandao-focus.rules' /usr/lib/udev/rules.d/99-rakazo-kandao-focus.rules
+run_sudo udevadm control --reload-rules || true
+run_sudo udevadm trigger --subsystem-match=usb || true
 REMOTE_SHA=\"\$(sha256sum /usr/share/APPLaunch/bin/M5CardputerZero-Rakazo | awk '{print \$1}')\"
 echo \"Backup directory: \$BACKUP_DIR\"
 echo \"Deployed SHA-256: \$REMOTE_SHA\"

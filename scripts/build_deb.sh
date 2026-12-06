@@ -37,6 +37,9 @@ install -d \
     "$stage_dir/usr/share/APPLaunch/applications" \
     "$stage_dir/usr/share/APPLaunch/bin" \
     "$stage_dir/usr/share/APPLaunch/share/images" \
+    "$stage_dir/usr/share/APPLaunch/share/rakazo/skills/kandao-focus/scripts" \
+    "$stage_dir/usr/share/APPLaunch/share/rakazo/skills/kandao-focus/references" \
+    "$stage_dir/usr/lib/udev/rules.d" \
     "$stage_dir/usr/share/doc/${pkg}"
 
 install -m 0644 "$app_root/packaging/control" "$stage_dir/DEBIAN/control"
@@ -44,8 +47,17 @@ install -m 0755 "$bin_path" "$stage_dir/usr/share/APPLaunch/bin/M5CardputerZero-
 if command -v aarch64-linux-gnu-strip >/dev/null 2>&1; then
     aarch64-linux-gnu-strip "$stage_dir/usr/share/APPLaunch/bin/M5CardputerZero-Rakazo"
 fi
+install -m 0755 "$app_root/scripts/rakazo-kandao-focus" "$stage_dir/usr/share/APPLaunch/bin/rakazo-kandao-focus"
 install -m 0644 "$app_root/applications/rakazo.desktop" "$stage_dir/usr/share/APPLaunch/applications/rakazo.desktop"
 install -m 0644 "$app_root/share/images/rakazo.png" "$stage_dir/usr/share/APPLaunch/share/images/rakazo.png"
+install -m 0644 "$app_root/share/skills/kandao-focus/SKILL.md" \
+    "$stage_dir/usr/share/APPLaunch/share/rakazo/skills/kandao-focus/SKILL.md"
+install -m 0755 "$app_root/share/skills/kandao-focus/scripts/kandao_focus_ctl.py" \
+    "$stage_dir/usr/share/APPLaunch/share/rakazo/skills/kandao-focus/scripts/kandao_focus_ctl.py"
+install -m 0644 "$app_root/share/skills/kandao-focus/references/protocol.md" \
+    "$stage_dir/usr/share/APPLaunch/share/rakazo/skills/kandao-focus/references/protocol.md"
+install -m 0644 "$app_root/packaging/99-rakazo-kandao-focus.rules" \
+    "$stage_dir/usr/lib/udev/rules.d/99-rakazo-kandao-focus.rules"
 install -m 0644 "$app_root/LICENSE" "$stage_dir/usr/share/doc/${pkg}/copyright"
 
 out_deb="$artifacts_dir/${pkg}_${version}_${arch}.deb"

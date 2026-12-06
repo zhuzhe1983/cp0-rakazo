@@ -6,7 +6,7 @@ Native 320 × 170 LVGL 9.5 client for self-hosted and cloud [Rakazo](https://git
 
 | Roster | Chat & Inline Image | Approval Card | Settings & PC Bridge | Sign In |
 | --- | --- | --- | --- | --- |
-| ![Roster](store/screenshots/rakazo-roster-320x170.png) | ![Chat](store/screenshots/rakazo-chat-320x170.png) | ![Approval](store/screenshots/rakazo-approval-320x170.png) | ![Settings](store/screenshots/rakazo-settings-320x170.png) | ![Login](store/screenshots/rakazo-login-320x170.png) |
+| ![Roster](store/screenshots/rakazo-roster-320x170.png) | ![Chat](store/screenshots/rakazo-chat-320x170.png) | ![Approval](store/screenshots/rakazo-approval-320x170.png) | ![Settings](store/screenshots/rakazo-settings-v04-320x170.png) | ![Login](store/screenshots/rakazo-login-320x170.png) |
 
 ## Features
 
@@ -24,6 +24,11 @@ Native 320 × 170 LVGL 9.5 client for self-hosted and cloud [Rakazo](https://git
   - Default-on settings (all toggleable in Settings): **Stream Replies**, **Tool Activity**, **Load Web Images**, and **Auto Allow PC** (automatic WebSocket PC Bridge pairing).
   - Supports older history pagination (`/rpc/threads/messages`), sending messages (`/rpc/threads/send`), mid-run follow-ups (`/rpc/threads/followUp`), stopping runs (`/rpc/threads/stop`), retrying failed runs (`/rpc/threads/retry`), and automatic mark-read (`/rpc/threads/markRead`).
   - Renders compact Markdown, tool step summaries, attachments, and inline artifact/web PNG & JPEG images for 320 × 170 readability.
+- **Built-in Standalone Kandao Focus Camera Skill & Controller**
+  - Works completely standalone **without** the `KandaoFocus` app installed.
+  - Bundles `share/skills/kandao-focus/` (`SKILL.md`, zero-dependency stdlib `scripts/kandao_focus_ctl.py`, `references/protocol.md`), udev rules (`99-rakazo-kandao-focus.rules`), and a native C++ headless controller (`M5CardputerZero-Rakazo --kandao-focus ...` / `rakazo-kandao-focus`).
+  - Automatically syncs/upgrades the `kandao-focus` skill on the connected Rakazo workspace via `/rpc/agentSkills/*` and provisions `skills/kandao-focus/` into local PC Bridge bot workspaces (toggleable in Settings -> `Focus Skill`).
+  - Supports both **USB direct** (`3283:1110` via Linux `USBDEVFS_CONTROL` + `UVCIOC_CTRL_QUERY` fallback + V4L2 snapshot) and **LAN ESP32 Focus Bridge** (WS-Discovery + HTTP REST/snapshot), enforcing host-timed STOP and AI-tracking pause/restore safety invariants.
 - **Bidirectional Voice (STT & TTS)**
   - On-device microphone recording over ES8389 `AMIC` with automatic gain control (AGC) and server STT (`/rpc/audio/transcribe`).
   - On-demand and auto TTS reply playback (`/rpc/audio/synthesize`) through CardputerZero speaker output.
@@ -60,14 +65,21 @@ Native 320 × 170 LVGL 9.5 client for self-hosted and cloud [Rakazo](https://git
 ## Build & Test
 
 ```bash
-# Run protocol, keymap, config, and live HTTP/SSE integration tests
+# Run protocol, keymap, config, Kandao skill sync, and live HTTP/SSE integration tests
 c++ -std=c++17 -I main/include -I /opt/homebrew/include \
   tests/rakazo_protocol_test.cpp main/src/rakazo_protocol.cpp \
   main/src/rakazo_config.cpp main/src/rakazo_http.cpp \
-  main/src/rakazo_client.cpp main/src/keyboard_keymap.c \
+  main/src/rakazo_client.cpp main/src/rakazo_audio.cpp \
+  main/src/rakazo_device_bridge.cpp main/src/rakazo_kandao_skill.cpp \
+  main/src/keyboard_keymap.c \
   -lcurl -lpthread -o /tmp/rakazo_protocol_test
 python3 tests/mock_rakazo_server.py 18765 &
 /tmp/rakazo_protocol_test http://127.0.0.1:18765
+
+# Standalone Kandao Focus camera CLI (works without KandaoFocus app installed)
+./dist/M5CardputerZero-Rakazo --kandao-focus status
+./dist/M5CardputerZero-Rakazo --kandao-focus move right --speed 5 --duration-ms 120 --execute
+./dist/M5CardputerZero-Rakazo --kandao-focus snapshot --output /tmp/kandao.jpg
 
 # Local macOS SDL debug build
 scons -j8

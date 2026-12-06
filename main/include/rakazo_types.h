@@ -210,12 +210,15 @@ struct ClientConfig {
     std::string language = "auto";  // "auto", "zh-CN", "en", "ja"
     bool auto_mark_read = true;
     bool auto_speak = true;         // Auto-speak new bot replies when server TTS is ready
+    bool voice_vad_auto_stop = true;   // Smart VAD silence auto-endpointing for streaming STT
+    bool voice_continuous = false;     // Hands-free continuous conversation loop
     std::string mic_source = "AMIC";  // "AMIC" (onboard ES8389 analog mic) or "DMIC"
     // Chat display & host computer bridge settings (all ON by default)
     bool stream_replies = true;
     bool show_tool_activity = true;
     bool load_remote_images = true;
     bool auto_allow_computer = true;
+    bool sync_camera_skill = true;  // Auto-sync standalone Kandao Focus skill to Rakazo & local workspace
     // Paired Rakazo User Device credentials (stored with 0600 permissions)
     std::string device_id;
     std::string device_token;
@@ -263,11 +266,13 @@ struct ClientSnapshot {
     bool voice_recording = false;
     bool voice_transcribing = false;
     uint64_t voice_record_started_ms = 0;
+    std::string voice_partial_text;
     uint64_t voice_transcript_seq = 0;
     std::string voice_transcript_text;
     bool voice_preparing = false;
     bool voice_speaking = false;
     std::string voice_speaking_msg_id;
+    std::string voice_speaking_caption;
     std::string voice_error;
 
     // Image cache & host computer bridge status
@@ -278,6 +283,11 @@ struct ClientSnapshot {
     std::string device_bridge_name;
     std::string device_bridge_id;
     std::string device_bridge_error;
+
+    // Built-in standalone Kandao Focus camera skill sync status
+    std::string camera_skill_status = "local";  // local|syncing|synced|error|disabled
+    std::string camera_skill_version = "v2";
+    std::string camera_skill_error;
 };
 
 }  // namespace rakazo

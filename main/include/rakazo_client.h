@@ -2,6 +2,7 @@
 
 #include "rakazo_audio.h"
 #include "rakazo_device_bridge.h"
+#include "rakazo_protocol.h"
 #include "rakazo_types.h"
 
 #include <atomic>
@@ -55,22 +56,27 @@ public:
     void trigger_routine(const std::string &routine_id);
 
     // Voice input (STT) and spoken reply output (TTS)
-    void start_voice_recording();
+    void start_voice_recording(int auto_endpoint_override = -1);
     void finish_voice_recording(bool auto_send);
     void cancel_voice_recording();
     void transcribe_wav_bytes(const std::vector<uint8_t> &wav_bytes, bool auto_send);
     void speak_text(const std::string &text, const std::string &bot_id = "", const std::string &message_id = "");
     void speak_latest_bot_reply();
     void stop_speaking();
+    float live_audio_level() const { return audio_recorder_.current_level(); }
 
     void set_language(const std::string &lang);
     void set_auto_mark_read(bool enabled);
     void set_auto_speak(bool enabled);
+    void set_voice_vad_auto_stop(bool enabled);
+    void set_voice_continuous(bool enabled);
     void set_mic_source(const std::string &mic_source);
     void set_stream_replies(bool enabled);
     void set_show_tool_activity(bool enabled);
     void set_load_remote_images(bool enabled);
     void set_auto_allow_computer(bool enabled);
+    void set_sync_camera_skill(bool enabled);
+    void sync_camera_skill_now(bool force = true);
     void reconnect_device_bridge();
     void clear_error();
 
@@ -108,6 +114,7 @@ private:
         TranscribeWav,
         SyncStreamPref,
         SyncDeviceBridge,
+        SyncCameraSkill,
     };
 
     struct Command {
@@ -122,7 +129,21 @@ private:
         explicit Command(CmdKind k) : kind(k) {}
     };
 
-    struct SpeakTask {
+    struct SttTask {
+        bool is_final = false;
+        uint64_t epoch = 0;
+        std::string server;
+        std::string token;
+        std::string space_id;
+        std::string lang;
+        std::vector<uint8_t> wav;
+        float rms = 0.0f;
+        bool had_committed = false;
+        std::string rec_error;
+        bool auto_send = true;
+    };
+
+    struct TtsTextTask {
         uint64_t epoch = 0;
         std::string server;
         std::string token;
@@ -131,6 +152,30 @@ private:
         std::string text;
         std::string bot_id;
         std::string message_id;
+        std::string source = "manual";
+        std::string run_key;
+        int seq = 0;
+        int64_t enqueued_ms = 0;
+        bool is_final = false;
+    };
+
+    struct TtsClipStream {
+        uint64_t epoch = 0;
+        std::string utterance;
+        std::string message_id;
+        std::string source = "manual";
+        std::string run_key;
+        int seq = 0;
+        int64_t enqueued_ms = 0;
+        std::string mime_type = "audio/mpeg";
+        bool is_final = false;
+
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::string> chunks;
+        bool eof = false;
+        bool aborted = false;
+        std::string error;
     };
 
     struct ImageTask {
@@ -147,7 +192,9 @@ private:
 
     void enqueue(Command cmd);
     void worker_loop();
-    void voice_loop();
+    void stt_loop();
+    void tts_fetch_loop();
+    void tts_play_loop();
     void image_loop();
     void thread_sse_loop();
     void notify_sse_loop();
@@ -156,6 +203,10 @@ private:
                                 const std::string &token,
                                 const std::string &user_id,
                                 bool force_reconnect);
+    void do_sync_camera_skill(const std::string &server,
+                              const std::string &token,
+                              const std::string &space_id,
+                              bool force);
     void put_image_cache_locked(const std::string &key, ImageCacheEntry entry);
 
     std::vector<std::string> build_headers(const std::string &token,
@@ -185,15 +236,28 @@ private:
                       const std::string &space_id,
                       const std::string &chat_id,
                       bool is_group);
-    void do_transcribe_wav(const std::string &server,
-                           const std::string &token,
-                           const std::string &space_id,
-                           const std::string &lang,
-                           const std::vector<uint8_t> &wav,
-                           bool auto_send);
+
+    static std::string join_transcript_parts(const std::vector<std::string> &parts);
+    bool transcribe_one_wav(const std::string &server,
+                            const std::string &token,
+                            const std::string &space_id,
+                            const std::string &lang,
+                            const std::vector<uint8_t> &wav,
+                            uint64_t stt_epoch,
+                            std::string &out_text,
+                            std::string &out_err);
+    void push_tts_utterances_locked(const std::vector<std::string> &utterances,
+                                    const std::string &bot_id,
+                                    const std::string &message_id,
+                                    bool reset_existing,
+                                    bool mark_final,
+                                    const std::string &source = "manual",
+                                    const std::string &run_key = "");
+    void trace_voice(const std::string &event, const std::string &kv) const;
+    void schedule_continuous_reopen();
     void maybe_trigger_auto_speak_locked();
     void enqueue_speak_locked(const std::string &text, const std::string &bot_id, const std::string &message_id);
-    void stop_speaking_locked();
+    void stop_speaking_locked(bool seal_reply = false);
     void bump_revision_locked();
     void bump_stream_epochs_locked();
 
@@ -201,13 +265,20 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable cmd_cv_;
     std::condition_variable sse_cv_;
-    std::condition_variable voice_cv_;
+    std::condition_variable stt_cv_;
+    std::condition_variable tts_fetch_cv_;
+    std::condition_variable tts_play_cv_;
     std::condition_variable image_cv_;
 
     ClientConfig config_;
     ClientSnapshot state_;
     std::deque<Command> queue_;
-    std::deque<SpeakTask> speak_queue_;
+    std::deque<SttTask> stt_queue_;
+    std::vector<std::string> stt_parts_;
+    std::deque<TtsTextTask> tts_text_queue_;
+    std::deque<std::shared_ptr<TtsClipStream>> tts_play_queue_;
+    std::shared_ptr<TtsClipStream> active_tts_clip_;
+    int tts_pending_items_ = 0;
     std::deque<ImageTask> image_queue_;
     std::map<std::string, ImageCacheEntry> image_cache_;
     std::list<std::string> image_lru_;
@@ -217,6 +288,7 @@ private:
     std::atomic<uint64_t> thread_sse_epoch_{1};
     std::atomic<uint64_t> notify_sse_epoch_{1};
     std::atomic<uint64_t> voice_epoch_{1};
+    std::atomic<uint64_t> stt_epoch_{1};
 
     bool thread_sse_wanted_ = false;
     bool notify_sse_wanted_ = false;
@@ -225,16 +297,27 @@ private:
     bool sse_chat_is_group_ = false;
     int64_t sse_cursor_ = -1;
 
-    // Auto-speak seed tracking (mirrors Rakazo mobile auto-speak.ts)
+    // Streaming auto-speak & continuous conversation state
     std::string last_spoken_chat_id_;
     std::string last_spoken_msg_id_;
+    StreamingReplySpeaker reply_speaker_;
+    bool voice_turn_active_ = false;
+    mutable std::mutex trace_mu_;
+    std::string tts_turn_run_id_;
+    int tts_turn_seq_ = 0;
+    int tts_turn_stream_count_ = 0;
+    int tts_turn_final_count_ = 0;
+    size_t tts_turn_chars_ = 0;
+    int stt_chunk_count_ = 0;
 
     AudioPlayer audio_player_;
     AudioRecorder audio_recorder_;
     std::unique_ptr<UserDeviceBridge> device_bridge_;
 
     std::thread worker_thread_;
-    std::thread voice_thread_;
+    std::thread stt_thread_;
+    std::thread tts_fetch_thread_;
+    std::thread tts_play_thread_;
     std::thread image_thread_;
     std::thread thread_sse_thread_;
     std::thread notify_sse_thread_;

@@ -32,7 +32,35 @@ std::vector<MarkdownImageRef> extract_markdown_images(const std::string &md);
 uint32_t bot_color_hex(const std::string &color_name);
 std::string format_markdown_compact(const std::string &md, bool strip_images = false);
 std::string truncate_utf8(const std::string &s, size_t max_bytes);
+std::string speakable_text(const std::string &raw);
+std::string sentence_key(const std::string &sentence);
+std::vector<std::string> split_sentences(const std::string &raw, bool allow_first_clause = false);
+std::vector<std::string> split_utterances(const std::string &raw, size_t min_chars = 12, size_t max_chars = 240);
 std::string extract_speakable_text(const ChatMessage &msg);
+
+class StreamingReplySpeaker {
+public:
+    explicit StreamingReplySpeaker(size_t max_stream_chars = 1800) : max_stream_chars_(max_stream_chars) {}
+
+    void reset();
+    void seal();
+    std::vector<std::string> take_streaming(const std::string &run_id, const std::string &live_text);
+    std::vector<std::string> take_final(const std::string &run_id, const std::string &final_text);
+
+private:
+    void ensure_run(const std::string &run_id);
+    static std::vector<std::string> apply_first_clause_split(const std::vector<std::string> &sentences,
+                                                             const std::string &clause);
+    static size_t agreed_prefix(const std::vector<std::string> &keys, const std::vector<std::string> &said);
+
+    size_t max_stream_chars_ = 1800;
+    std::string run_id_;
+    std::vector<std::string> said_keys_;
+    size_t said_chars_ = 0;
+    bool held_ = false;
+    bool first_emitted_ = false;
+    std::string first_clause_text_;
+};
 
 nlohmann::json wrap_orpc_input(const nlohmann::json &input);
 bool unwrap_orpc_response(const std::string &body, nlohmann::json &out_json, std::string &out_error);

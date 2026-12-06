@@ -1,5 +1,5 @@
 Package: rakazo
-Version: 0.3.0-m5stack1
+Version: 0.4.0-m5stack1
 Architecture: arm64
 Maintainer: Zhu Zhe <1917345+zhuzhe1983@users.noreply.github.com>
 Section: APPLaunch
@@ -10,5 +10,6 @@ Homepage: https://github.com/CardputerZero/Rakazo
 Description: Rakazo AI teammates client for CardputerZero
  Native LVGL 9.5 client for self-hosted and cloud Rakazo workspaces.
  Supports streaming replies, tool activity display, inline web and artifact
- images, auto-allowed host computer bridge for bots, voice STT/TTS, spaces,
- approvals, and routines.
+ images, auto-allowed host computer bridge for bots, built-in standalone
+ Kandao Focus camera control skill (USB direct & LAN bridge), voice STT/TTS,
+ spaces, approvals, and routines.

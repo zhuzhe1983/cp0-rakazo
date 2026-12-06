@@ -91,11 +91,14 @@ bool load_client_config(const std::string &path, ClientConfig &out_cfg) {
         if (j.contains("language") && j["language"].is_string()) out_cfg.language = j["language"].get<std::string>();
         if (j.contains("auto_mark_read") && j["auto_mark_read"].is_boolean()) out_cfg.auto_mark_read = j["auto_mark_read"].get<bool>();
         if (j.contains("auto_speak") && j["auto_speak"].is_boolean()) out_cfg.auto_speak = j["auto_speak"].get<bool>();
+        if (j.contains("voice_vad_auto_stop") && j["voice_vad_auto_stop"].is_boolean()) out_cfg.voice_vad_auto_stop = j["voice_vad_auto_stop"].get<bool>();
+        if (j.contains("voice_continuous") && j["voice_continuous"].is_boolean()) out_cfg.voice_continuous = j["voice_continuous"].get<bool>();
         if (j.contains("mic_source") && j["mic_source"].is_string()) out_cfg.mic_source = j["mic_source"].get<std::string>();
         if (j.contains("stream_replies") && j["stream_replies"].is_boolean()) out_cfg.stream_replies = j["stream_replies"].get<bool>();
         if (j.contains("show_tool_activity") && j["show_tool_activity"].is_boolean()) out_cfg.show_tool_activity = j["show_tool_activity"].get<bool>();
         if (j.contains("load_remote_images") && j["load_remote_images"].is_boolean()) out_cfg.load_remote_images = j["load_remote_images"].get<bool>();
         if (j.contains("auto_allow_computer") && j["auto_allow_computer"].is_boolean()) out_cfg.auto_allow_computer = j["auto_allow_computer"].get<bool>();
+        if (j.contains("sync_camera_skill") && j["sync_camera_skill"].is_boolean()) out_cfg.sync_camera_skill = j["sync_camera_skill"].get<bool>();
         if (j.contains("device_id") && j["device_id"].is_string()) out_cfg.device_id = j["device_id"].get<std::string>();
         if (j.contains("device_token") && j["device_token"].is_string()) out_cfg.device_token = j["device_token"].get<std::string>();
         if (j.contains("device_user_id") && j["device_user_id"].is_string()) out_cfg.device_user_id = j["device_user_id"].get<std::string>();
@@ -124,11 +127,14 @@ bool save_client_config(const std::string &path, const ClientConfig &cfg, std::s
         {"language", cfg.language},
         {"auto_mark_read", cfg.auto_mark_read},
         {"auto_speak", cfg.auto_speak},
+        {"voice_vad_auto_stop", cfg.voice_vad_auto_stop},
+        {"voice_continuous", cfg.voice_continuous},
         {"mic_source", cfg.mic_source},
         {"stream_replies", cfg.stream_replies},
         {"show_tool_activity", cfg.show_tool_activity},
         {"load_remote_images", cfg.load_remote_images},
         {"auto_allow_computer", cfg.auto_allow_computer},
+        {"sync_camera_skill", cfg.sync_camera_skill},
         {"device_id", cfg.device_id},
         {"device_token", cfg.device_token},
         {"device_user_id", cfg.device_user_id},

@@ -2,16 +2,96 @@
 
 #include "rakazo_config.h"
 #include "rakazo_http.h"
+#include "rakazo_kandao_skill.h"
 #include "rakazo_protocol.h"
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <ctime>
+#include <fstream>
 #include <nlohmann/json.hpp>
+#include <sstream>
+#include <sys/stat.h>
 
 namespace rakazo {
 namespace {
+
+int64_t steady_now_ms() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+size_t count_utf8_chars(const std::string &s) {
+    size_t n = 0;
+    for (unsigned char c : s) {
+        if ((c & 0xC0u) != 0x80u) ++n;
+    }
+    return n;
+}
+
+std::string trace_preview(const std::string &raw, size_t max_chars = 28u) {
+    std::string out;
+    out.reserve(raw.size());
+    size_t chars = 0;
+    bool prev_sp = false;
+    for (size_t i = 0; i < raw.size();) {
+        unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (!out.empty() && !prev_sp) {
+                out.push_back(' ');
+                chars++;
+                prev_sp = true;
+            }
+            ++i;
+            continue;
+        }
+        prev_sp = false;
+        size_t step = (c < 0x80u) ? 1u : ((c & 0xE0u) == 0xC0u ? 2u : ((c & 0xF0u) == 0xE0u ? 3u : 4u));
+        if (i + step > raw.size()) step = raw.size() - i;
+        if (chars >= max_chars) {
+            out += "…";
+            break;
+        }
+        if (step == 1u && (c == '"' || c == '\\')) {
+            out.push_back('\'');
+        } else {
+            out.append(raw, i, step);
+        }
+        chars++;
+        i += step;
+    }
+    return out;
+}
+
+std::string resolve_voice_trace_path() {
+    const char *env = std::getenv("M5_RAKAZO_VOICE_TRACE_LOG");
+    if (env && env[0]) {
+        std::string v(env);
+        if (v == "0" || v == "off" || v == "false" || v == "none") return {};
+        return v;
+    }
+    const char *xdg = std::getenv("XDG_STATE_HOME");
+    if (xdg && xdg[0]) {
+        return std::string(xdg) + "/rakazo/voice-trace.log";
+    }
+    const char *home = std::getenv("HOME");
+    if (home && home[0]) {
+        return std::string(home) + "/.local/state/rakazo/voice-trace.log";
+    }
+    return "/tmp/rakazo-voice-trace.log";
+}
+
+void ensure_parent_dirs(const std::string &file_path) {
+    size_t pos = 1;
+    while ((pos = file_path.find('/', pos)) != std::string::npos) {
+        std::string dir = file_path.substr(0, pos);
+        if (!dir.empty()) ::mkdir(dir.c_str(), 0755);
+        ++pos;
+    }
+}
 
 std::string extract_api_error(const std::string &body, long status, const std::string &transport_err) {
     if (!transport_err.empty()) return transport_err;
@@ -128,7 +208,9 @@ void RakazoClient::start() {
         stop_.store(false);
         started_ = true;
         worker_thread_ = std::thread(&RakazoClient::worker_loop, this);
-        voice_thread_ = std::thread(&RakazoClient::voice_loop, this);
+        stt_thread_ = std::thread(&RakazoClient::stt_loop, this);
+        tts_fetch_thread_ = std::thread(&RakazoClient::tts_fetch_loop, this);
+        tts_play_thread_ = std::thread(&RakazoClient::tts_play_loop, this);
         image_thread_ = std::thread(&RakazoClient::image_loop, this);
         thread_sse_thread_ = std::thread(&RakazoClient::thread_sse_loop, this);
         notify_sse_thread_ = std::thread(&RakazoClient::notify_sse_loop, this);
@@ -143,7 +225,12 @@ void RakazoClient::shutdown() {
         stop_.store(true);
         thread_sse_wanted_ = false;
         notify_sse_wanted_ = false;
-        stop_speaking_locked();
+        stt_epoch_.fetch_add(1);
+        stt_queue_.clear();
+        stt_parts_.clear();
+        stt_chunk_count_ = 0;
+        voice_turn_active_ = false;
+        stop_speaking_locked(true);
         bump_stream_epochs_locked();
         started_ = false;
     }
@@ -151,11 +238,15 @@ void RakazoClient::shutdown() {
     audio_recorder_.cancel();
     audio_player_.stop();
     cmd_cv_.notify_all();
-    voice_cv_.notify_all();
+    stt_cv_.notify_all();
+    tts_fetch_cv_.notify_all();
+    tts_play_cv_.notify_all();
     image_cv_.notify_all();
     sse_cv_.notify_all();
     if (worker_thread_.joinable()) worker_thread_.join();
-    if (voice_thread_.joinable()) voice_thread_.join();
+    if (stt_thread_.joinable()) stt_thread_.join();
+    if (tts_fetch_thread_.joinable()) tts_fetch_thread_.join();
+    if (tts_play_thread_.joinable()) tts_play_thread_.join();
     if (image_thread_.joinable()) image_thread_.join();
     if (thread_sse_thread_.joinable()) thread_sse_thread_.join();
     if (notify_sse_thread_.joinable()) notify_sse_thread_.join();
@@ -260,6 +351,10 @@ void RakazoClient::open_chat(const std::string &space_id, const std::string &cha
                     break;
                 }
             }
+            // Stop previous chat's TTS and reset streaming speaker when switching agents
+            stop_speaking_locked(false);
+            reply_speaker_.reset();
+            voice_turn_active_ = false;
             // Cancel pending image downloads from previous chat so new chat's images load immediately
             image_queue_.clear();
             // Clear transient error entries so re-entering a chat retries failed images
@@ -378,11 +473,41 @@ void RakazoClient::set_auto_mark_read(bool enabled) {
 }
 
 void RakazoClient::set_auto_speak(bool enabled) {
-    std::lock_guard<std::mutex> lk(mutex_);
-    config_.auto_speak = enabled;
-    if (!enabled) {
-        stop_speaking_locked();
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        config_.auto_speak = enabled;
+        if (!enabled) {
+            stop_speaking_locked(true);
+        } else {
+            for (auto it = state_.thread.messages.rbegin(); it != state_.thread.messages.rend(); ++it) {
+                if (it->role == "bot" && !it->id.empty()) {
+                    last_spoken_msg_id_ = it->id;
+                    break;
+                }
+            }
+            reply_speaker_.reset();
+        }
+        std::string err;
+        save_client_config(config_path_, config_, err);
+        bump_revision_locked();
     }
+    tts_fetch_cv_.notify_all();
+    tts_play_cv_.notify_all();
+}
+
+void RakazoClient::set_voice_vad_auto_stop(bool enabled) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    config_.voice_vad_auto_stop = enabled;
+    std::string err;
+    save_client_config(config_path_, config_, err);
+    bump_revision_locked();
+}
+
+void RakazoClient::set_voice_continuous(bool enabled) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    config_.voice_continuous = enabled;
+    if (!enabled) voice_turn_active_ = false;
+    else config_.voice_vad_auto_stop = true;
     std::string err;
     save_client_config(config_path_, config_, err);
     bump_revision_locked();
@@ -446,6 +571,31 @@ void RakazoClient::set_auto_allow_computer(bool enabled) {
 void RakazoClient::reconnect_device_bridge() {
     Command c{CmdKind::SyncDeviceBridge};
     c.flag = true;
+    enqueue(std::move(c));
+}
+
+void RakazoClient::set_sync_camera_skill(bool enabled) {
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        config_.sync_camera_skill = enabled;
+        std::string err;
+        save_client_config(config_path_, config_, err);
+        if (!enabled) {
+            state_.camera_skill_status = "disabled";
+            state_.camera_skill_error.clear();
+        }
+        bump_revision_locked();
+    }
+    if (enabled) {
+        Command c{CmdKind::SyncCameraSkill};
+        c.flag = false;
+        enqueue(std::move(c));
+    }
+}
+
+void RakazoClient::sync_camera_skill_now(bool force) {
+    Command c{CmdKind::SyncCameraSkill};
+    c.flag = force;
     enqueue(std::move(c));
 }
 
@@ -561,6 +711,143 @@ void RakazoClient::sync_device_bridge_now(const std::string &server,
     device_bridge_->configure(true, server, token, user_id, use_id, use_tok, dev_name, force_reconnect);
 }
 
+void RakazoClient::do_sync_camera_skill(const std::string &server,
+                                        const std::string &token,
+                                        const std::string &space_id,
+                                        bool force) {
+    // Always ensure the local standalone skill + script are provisioned on CardputerZero
+    ensure_shared_kandao_skill();
+
+    bool want_sync = false;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        want_sync = config_.sync_camera_skill;
+        if (!want_sync && !force) {
+            state_.camera_skill_status = "disabled";
+            state_.camera_skill_error.clear();
+            bump_revision_locked();
+            return;
+        }
+        if (server.empty() || token.empty()) {
+            state_.camera_skill_status = "local";
+            state_.camera_skill_error.clear();
+            bump_revision_locked();
+            return;
+        }
+        state_.camera_skill_status = "syncing";
+        state_.camera_skill_error.clear();
+        bump_revision_locked();
+    }
+
+    std::string body, err;
+    long status = 0;
+    if (!rpc_post(server, token, space_id, "/rpc/agentSkills/list",
+                  wrap_orpc_input(nlohmann::json::object()).dump(), body, status, err)) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        // Older servers without /rpc/agentSkills fall back cleanly to local PC Bridge skill
+        state_.camera_skill_status = (status == 404) ? "local" : "error";
+        state_.camera_skill_error = (status == 404) ? "" : err;
+        bump_revision_locked();
+        return;
+    }
+
+    nlohmann::json list_json;
+    if (!unwrap_orpc_response(body, list_json, err) || !list_json.is_array()) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        state_.camera_skill_status = "local";
+        state_.camera_skill_error.clear();
+        bump_revision_locked();
+        return;
+    }
+
+    std::string existing_id;
+    bool existing_read_only = false;
+    std::string existing_source;
+    for (const auto &entry : list_json) {
+        if (!entry.is_object()) continue;
+        std::string nm = entry.value("name", "");
+        std::string low = nm;
+        for (char &ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (low == kKandaoSkillName || low == "kandao focus") {
+            existing_id = entry.value("id", "");
+            existing_read_only = entry.value("readOnly", false);
+            existing_source = entry.value("source", "user");
+            break;
+        }
+    }
+
+    std::string skill_md = load_kandao_skill_markdown();
+    std::string skill_script = load_kandao_skill_script();
+    std::string target_id = existing_id;
+
+    if (existing_id.empty()) {
+        nlohmann::json create_in = {{"content", skill_md}};
+        std::string cbody, cerr;
+        long cstatus = 0;
+        if (!rpc_post(server, token, space_id, "/rpc/agentSkills/create",
+                      wrap_orpc_input(create_in).dump(), cbody, cstatus, cerr)) {
+            std::lock_guard<std::mutex> lk(mutex_);
+            state_.camera_skill_status = "error";
+            state_.camera_skill_error = cerr;
+            bump_revision_locked();
+            return;
+        }
+        nlohmann::json created;
+        if (unwrap_orpc_response(cbody, created, cerr) && created.is_object()) {
+            target_id = created.value("id", "");
+        }
+    } else if (!existing_read_only && existing_source == "user") {
+        // Inspect existing skill content so we upgrade managed versions cleanly
+        nlohmann::json get_in = {{"skillId", existing_id}};
+        std::string gbody, gerr;
+        long gstatus = 0;
+        bool need_update = force;
+        if (rpc_post(server, token, space_id, "/rpc/agentSkills/get",
+                     wrap_orpc_input(get_in).dump(), gbody, gstatus, gerr)) {
+            nlohmann::json got;
+            if (unwrap_orpc_response(gbody, got, gerr) && got.is_object()) {
+                std::string cur_content = got.value("content", "");
+                bool has_current = (cur_content.find(kKandaoSkillMarker) != std::string::npos);
+                bool is_managed = (cur_content.find(kKandaoSkillMarkerPrefix) != std::string::npos);
+                if (!has_current && (is_managed || force)) {
+                    need_update = true;
+                }
+            }
+        }
+        if (need_update) {
+            nlohmann::json upd_in = {{"skillId", existing_id}, {"content", skill_md}};
+            std::string ubody, uerr;
+            long ustatus = 0;
+            if (!rpc_post(server, token, space_id, "/rpc/agentSkills/update",
+                          wrap_orpc_input(upd_in).dump(), ubody, ustatus, uerr)) {
+                std::lock_guard<std::mutex> lk(mutex_);
+                state_.camera_skill_status = "error";
+                state_.camera_skill_error = uerr;
+                bump_revision_locked();
+                return;
+            }
+        }
+    }
+
+    // Attach/upgrade the standalone zero-dependency controller script beside SKILL.md
+    if (!target_id.empty() && !existing_read_only && !skill_script.empty() && skill_script.size() < 95000u) {
+        nlohmann::json file_in = {
+            {"skillId", target_id},
+            {"file", {{"path", "scripts/kandao_focus_ctl.py"}, {"content", skill_script}}},
+        };
+        std::string fbody, ferr;
+        long fstatus = 0;
+        rpc_post(server, token, space_id, "/rpc/agentSkills/update",
+                 wrap_orpc_input(file_in).dump(), fbody, fstatus, ferr);
+    }
+
+    std::lock_guard<std::mutex> lk(mutex_);
+    state_.camera_skill_status = "synced";
+    state_.camera_skill_version = kKandaoSkillVersion;
+    state_.camera_skill_error.clear();
+    bump_revision_locked();
+}
+
 void RakazoClient::clear_error() {
     std::lock_guard<std::mutex> lk(mutex_);
     state_.error_message.clear();
@@ -568,44 +855,152 @@ void RakazoClient::clear_error() {
     bump_revision_locked();
 }
 
-void RakazoClient::stop_speaking_locked() {
+void RakazoClient::stop_speaking_locked(bool seal_reply) {
     voice_epoch_.fetch_add(1);
-    speak_queue_.clear();
+    tts_text_queue_.clear();
+    for (auto &clip : tts_play_queue_) {
+        if (clip) {
+            std::lock_guard<std::mutex> clk(clip->mu);
+            clip->aborted = true;
+            clip->eof = true;
+            clip->cv.notify_all();
+        }
+    }
+    tts_play_queue_.clear();
+    if (active_tts_clip_) {
+        std::lock_guard<std::mutex> clk(active_tts_clip_->mu);
+        active_tts_clip_->aborted = true;
+        active_tts_clip_->eof = true;
+        active_tts_clip_->cv.notify_all();
+        active_tts_clip_.reset();
+    }
+    tts_pending_items_ = 0;
+    if (seal_reply) {
+        reply_speaker_.seal();
+    }
     state_.voice_preparing = false;
     state_.voice_speaking = false;
     state_.voice_speaking_msg_id.clear();
+    state_.voice_speaking_caption.clear();
     audio_player_.stop();
 }
 
 void RakazoClient::stop_speaking() {
     {
         std::lock_guard<std::mutex> lk(mutex_);
-        stop_speaking_locked();
+        voice_turn_active_ = false;
+        stop_speaking_locked(true);
         bump_revision_locked();
     }
-    voice_cv_.notify_all();
+    tts_fetch_cv_.notify_all();
+    tts_play_cv_.notify_all();
+}
+
+void RakazoClient::trace_voice(const std::string &event, const std::string &kv) const {
+    std::string path = resolve_voice_trace_path();
+    if (path.empty()) return;
+
+    auto now = std::chrono::system_clock::now();
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
+    std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_val{};
+#ifdef _WIN32
+    localtime_s(&tm_val, &tt);
+#else
+    localtime_r(&tt, &tm_val);
+#endif
+    char tbuf[40];
+    std::snprintf(tbuf, sizeof(tbuf), "%04d-%02d-%02d %02d:%02d:%02d.%03d",
+                  tm_val.tm_year + 1900, tm_val.tm_mon + 1, tm_val.tm_mday,
+                  tm_val.tm_hour, tm_val.tm_min, tm_val.tm_sec,
+                  static_cast<int>(ms.count()));
+
+    std::lock_guard<std::mutex> lk(trace_mu_);
+    ensure_parent_dirs(path);
+    struct stat st{};
+    if (::stat(path.c_str(), &st) == 0 && st.st_size > 256 * 1024) {
+        std::string bak = path + ".1";
+        std::remove(bak.c_str());
+        std::rename(path.c_str(), bak.c_str());
+    }
+    std::ofstream ofs(path, std::ios::app);
+    if (!ofs.is_open()) return;
+    ofs << tbuf << ' ' << event;
+    if (!kv.empty()) ofs << ' ' << kv;
+    ofs << '\n';
+}
+
+void RakazoClient::push_tts_utterances_locked(const std::vector<std::string> &utterances,
+                                              const std::string &bot_id,
+                                              const std::string &message_id,
+                                              bool reset_existing,
+                                              bool mark_final,
+                                              const std::string &source,
+                                              const std::string &run_key) {
+    if (utterances.empty() || config_.server_url.empty() || config_.bearer_token.empty()) return;
+    if (reset_existing) {
+        stop_speaking_locked(false);
+    }
+    std::string eff_run = !run_key.empty() ? run_key : (!message_id.empty() ? message_id : "manual");
+    if (eff_run != tts_turn_run_id_ || (reset_existing && source == "manual")) {
+        tts_turn_run_id_ = eff_run;
+        tts_turn_seq_ = 0;
+        tts_turn_stream_count_ = 0;
+        tts_turn_final_count_ = 0;
+        tts_turn_chars_ = 0;
+    }
+    uint64_t ep = voice_epoch_.load();
+    std::string sp = !state_.thread.space_id.empty() ? state_.thread.space_id : state_.active_space_id;
+    int64_t now_ms = steady_now_ms();
+    for (size_t i = 0; i < utterances.size(); ++i) {
+        TtsTextTask t;
+        t.epoch = ep;
+        t.server = config_.server_url;
+        t.token = config_.bearer_token;
+        t.space_id = sp;
+        t.lang = config_.language;
+        t.text = utterances[i];
+        t.bot_id = bot_id;
+        t.message_id = message_id;
+        t.source = source;
+        t.run_key = eff_run;
+        t.seq = ++tts_turn_seq_;
+        t.enqueued_ms = now_ms;
+        t.is_final = mark_final && (i + 1 == utterances.size());
+
+        size_t chars = count_utf8_chars(t.text);
+        tts_turn_chars_ += chars;
+        if (source == "stream") tts_turn_stream_count_++;
+        else if (source == "final") tts_turn_final_count_++;
+
+        std::ostringstream oss;
+        oss << "epoch=" << ep
+            << " run=\"" << trace_preview(eff_run, 32) << "\""
+            << " src=\"" << source << "\""
+            << " seq=" << t.seq
+            << " batch=" << utterances.size()
+            << " chars=" << chars
+            << " turn_chars=" << tts_turn_chars_
+            << " preview=\"" << trace_preview(t.text, 28) << "\"";
+        trace_voice("TTS_ENQUEUE", oss.str());
+
+        tts_text_queue_.push_back(std::move(t));
+        tts_pending_items_++;
+    }
+    if (!state_.voice_speaking) {
+        state_.voice_preparing = true;
+    }
+    state_.voice_speaking_msg_id = message_id;
+    state_.voice_error.clear();
+    bump_revision_locked();
 }
 
 void RakazoClient::enqueue_speak_locked(const std::string &text,
                                         const std::string &bot_id,
                                         const std::string &message_id) {
-    if (text.empty() || config_.server_url.empty() || config_.bearer_token.empty()) return;
-    stop_speaking_locked();
-    SpeakTask task;
-    task.epoch = voice_epoch_.load();
-    task.server = config_.server_url;
-    task.token = config_.bearer_token;
-    task.space_id = !state_.thread.space_id.empty() ? state_.thread.space_id : state_.active_space_id;
-    task.lang = config_.language;
-    task.text = text;
-    task.bot_id = bot_id;
-    task.message_id = message_id;
-    speak_queue_.push_back(std::move(task));
-    state_.voice_preparing = true;
-    state_.voice_speaking = false;
-    state_.voice_speaking_msg_id = message_id;
-    state_.voice_error.clear();
-    bump_revision_locked();
+    auto utts = split_utterances(text);
+    if (utts.empty() && !text.empty()) utts.push_back(text);
+    push_tts_utterances_locked(utts, bot_id, message_id, true, true);
 }
 
 void RakazoClient::speak_text(const std::string &text, const std::string &bot_id, const std::string &message_id) {
@@ -618,7 +1013,7 @@ void RakazoClient::speak_text(const std::string &text, const std::string &bot_id
         }
         enqueue_speak_locked(text, bot_id, message_id);
     }
-    voice_cv_.notify_one();
+    tts_fetch_cv_.notify_one();
 }
 
 void RakazoClient::speak_latest_bot_reply() {
@@ -626,7 +1021,8 @@ void RakazoClient::speak_latest_bot_reply() {
     {
         std::lock_guard<std::mutex> lk(mutex_);
         if (state_.voice_speaking || state_.voice_preparing) {
-            stop_speaking_locked();
+            voice_turn_active_ = false;
+            stop_speaking_locked(true);
             bump_revision_locked();
             notify = true;
         } else {
@@ -647,17 +1043,23 @@ void RakazoClient::speak_latest_bot_reply() {
                     bump_revision_locked();
                 } else {
                     std::string bot_id = state_.thread.is_group ? "" : state_.thread.chat_id;
+                    last_spoken_msg_id_ = target->id;
                     enqueue_speak_locked(spoken, bot_id, target->id);
                     notify = true;
                 }
             }
         }
     }
-    if (notify) voice_cv_.notify_all();
+    if (notify) {
+        tts_fetch_cv_.notify_all();
+        tts_play_cv_.notify_all();
+    }
 }
 
-void RakazoClient::start_voice_recording() {
-    std::string mic_source;
+void RakazoClient::start_voice_recording(int auto_endpoint_override) {
+    std::string mic_source, server, token, space_id, lang;
+    uint64_t epoch = 0;
+    bool use_vad = false;
     {
         std::lock_guard<std::mutex> lk(mutex_);
         if (state_.voice_recording || state_.voice_transcribing) return;
@@ -666,15 +1068,58 @@ void RakazoClient::start_voice_recording() {
             bump_revision_locked();
             return;
         }
-        stop_speaking_locked();
+        stop_speaking_locked(true);
+        epoch = stt_epoch_.fetch_add(1) + 1;
+        stt_queue_.clear();
+        stt_parts_.clear();
+        stt_chunk_count_ = 0;
         mic_source = config_.mic_source;
+        server = config_.server_url;
+        token = config_.bearer_token;
+        space_id = !state_.thread.space_id.empty() ? state_.thread.space_id : state_.active_space_id;
+        lang = config_.language;
+        use_vad = (auto_endpoint_override >= 0)
+                      ? (auto_endpoint_override != 0)
+                      : (config_.voice_continuous || config_.voice_vad_auto_stop);
+        state_.voice_partial_text.clear();
         state_.voice_error.clear();
         bump_revision_locked();
     }
-    voice_cv_.notify_all();
+    tts_fetch_cv_.notify_all();
+    tts_play_cv_.notify_all();
+
+    auto on_phrase_chunk = [this, epoch, server, token, space_id, lang](std::vector<uint8_t> chunk_wav) {
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            if (stt_epoch_.load() != epoch || !state_.voice_recording) return;
+            SttTask t;
+            t.is_final = false;
+            t.epoch = epoch;
+            t.server = server;
+            t.token = token;
+            t.space_id = space_id;
+            t.lang = lang;
+            t.wav = std::move(chunk_wav);
+            stt_queue_.push_back(std::move(t));
+        }
+        stt_cv_.notify_one();
+    };
+
+    auto on_vad_end = [this, epoch]() {
+        bool should_finish = false;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            if (stt_epoch_.load() == epoch && state_.voice_recording) {
+                should_finish = true;
+            }
+        }
+        if (should_finish) {
+            finish_voice_recording(true);
+        }
+    };
 
     std::string err;
-    if (!audio_recorder_.start(mic_source, err)) {
+    if (!audio_recorder_.start(mic_source, err, std::move(on_phrase_chunk), std::move(on_vad_end), use_vad)) {
         std::lock_guard<std::mutex> lk(mutex_);
         state_.voice_recording = false;
         state_.voice_record_started_ms = 0;
@@ -691,40 +1136,120 @@ void RakazoClient::start_voice_recording() {
 }
 
 void RakazoClient::finish_voice_recording(bool auto_send) {
+    uint64_t epoch = 0;
+    std::string server, token, space_id, lang;
     {
         std::lock_guard<std::mutex> lk(mutex_);
         if (!state_.voice_recording) return;
+        epoch = stt_epoch_.load();
+        server = config_.server_url;
+        token = config_.bearer_token;
+        space_id = !state_.thread.space_id.empty() ? state_.thread.space_id : state_.active_space_id;
+        lang = config_.language;
         state_.voice_recording = false;
         state_.voice_record_started_ms = 0;
         state_.voice_transcribing = true;
         state_.voice_error.clear();
         bump_revision_locked();
     }
-    Command c{CmdKind::FinishVoiceRec};
-    c.flag = auto_send;
-    enqueue(std::move(c));
+
+    std::thread([this, epoch, server, token, space_id, lang, auto_send]() {
+        std::vector<uint8_t> wav;
+        float rms = 0.0f;
+        bool had_committed = false;
+        std::string rerr;
+        audio_recorder_.stop_tail_and_read(wav, rms, had_committed, rerr);
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            if (stop_.load() || stt_epoch_.load() != epoch) return;
+            SttTask t;
+            t.is_final = true;
+            t.epoch = epoch;
+            t.server = server;
+            t.token = token;
+            t.space_id = space_id;
+            t.lang = lang;
+            t.wav = std::move(wav);
+            t.rms = rms;
+            t.had_committed = had_committed;
+            t.rec_error = std::move(rerr);
+            t.auto_send = auto_send;
+            stt_queue_.push_back(std::move(t));
+        }
+        stt_cv_.notify_one();
+    }).detach();
 }
 
 void RakazoClient::cancel_voice_recording() {
-    audio_recorder_.cancel();
-    std::lock_guard<std::mutex> lk(mutex_);
-    state_.voice_recording = false;
-    state_.voice_record_started_ms = 0;
-    state_.voice_error.clear();
-    bump_revision_locked();
-}
-
-void RakazoClient::transcribe_wav_bytes(const std::vector<uint8_t> &wav_bytes, bool auto_send) {
-    Command c{CmdKind::TranscribeWav};
-    c.flag = auto_send;
-    c.bytes = wav_bytes;
     {
         std::lock_guard<std::mutex> lk(mutex_);
-        state_.voice_transcribing = true;
+        stt_epoch_.fetch_add(1);
+        stt_queue_.clear();
+        stt_parts_.clear();
+        stt_chunk_count_ = 0;
+        voice_turn_active_ = false;
+        state_.voice_recording = false;
+        state_.voice_transcribing = false;
+        state_.voice_record_started_ms = 0;
+        state_.voice_partial_text.clear();
         state_.voice_error.clear();
         bump_revision_locked();
     }
-    enqueue(std::move(c));
+    audio_recorder_.cancel();
+    stt_cv_.notify_all();
+}
+
+void RakazoClient::transcribe_wav_bytes(const std::vector<uint8_t> &wav_bytes, bool auto_send) {
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        uint64_t ep = stt_epoch_.fetch_add(1) + 1;
+        stt_queue_.clear();
+        stt_parts_.clear();
+        stt_chunk_count_ = 0;
+        state_.voice_transcribing = true;
+        state_.voice_partial_text.clear();
+        state_.voice_error.clear();
+        SttTask t;
+        t.is_final = true;
+        t.epoch = ep;
+        t.server = config_.server_url;
+        t.token = config_.bearer_token;
+        t.space_id = !state_.thread.space_id.empty() ? state_.thread.space_id : state_.active_space_id;
+        t.lang = config_.language;
+        t.wav = wav_bytes;
+        t.rms = 0.1f;
+        t.had_committed = false;
+        t.auto_send = auto_send;
+        stt_queue_.push_back(std::move(t));
+        bump_revision_locked();
+    }
+    stt_cv_.notify_one();
+}
+
+void RakazoClient::schedule_continuous_reopen() {
+    std::string expected_chat;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (!voice_turn_active_ || !config_.voice_continuous || stop_.load()) return;
+        voice_turn_active_ = false;
+        expected_chat = state_.thread.chat_id;
+    }
+    std::thread([this, expected_chat]() {
+        // 650ms echo guard so mic does not pick up speaker room tail
+        for (int i = 0; i < 13 && !stop_.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        if (stop_.load()) return;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            if (!config_.voice_continuous || state_.thread.chat_id != expected_chat ||
+                state_.voice_recording || state_.voice_transcribing ||
+                state_.voice_speaking || state_.voice_preparing || state_.thread.is_running()) {
+                return;
+            }
+        }
+        start_voice_recording(1);
+    }).detach();
 }
 
 void RakazoClient::maybe_trigger_auto_speak_locked() {
@@ -743,21 +1268,59 @@ void RakazoClient::maybe_trigger_auto_speak_locked() {
     if (last_spoken_chat_id_ != tv.chat_id) {
         last_spoken_chat_id_ = tv.chat_id;
         last_spoken_msg_id_ = last_bot_id;
+        reply_speaker_.reset();
         return;
     }
     if (!config_.auto_speak || !state_.voice.ready || state_.voice_recording) {
-        last_spoken_msg_id_ = last_bot_id;
+        if (!tv.is_running()) {
+            last_spoken_msg_id_ = last_bot_id;
+            reply_speaker_.reset();
+        }
         return;
     }
-    if (tv.is_running()) return;
-    if (!last_bot || last_bot->id.empty() || last_bot->id == last_spoken_msg_id_) return;
 
+    std::string bot_id = tv.is_group ? "" : tv.chat_id;
+    std::string run_key = !tv.run_id.empty() ? tv.run_id : tv.chat_id;
+
+    // 1. STREAMING TTS: speak each completed sentence WHILE SSE thread.progress is still streaming!
+    if (tv.is_running()) {
+        if (!tv.live_progress_text.empty()) {
+            auto fresh = reply_speaker_.take_streaming(run_key, tv.live_progress_text);
+            if (!fresh.empty()) {
+                push_tts_utterances_locked(fresh, bot_id, "live:" + run_key, false, false, "stream", run_key);
+                tts_fetch_cv_.notify_one();
+            }
+        }
+        return;
+    }
+
+    // 2. FINAL TAIL: speak ONLY the remaining unsaid sentences once the reply completes!
+    if (!last_bot || last_bot->id.empty() || last_bot->id == last_spoken_msg_id_) return;
     last_spoken_msg_id_ = last_bot->id;
     std::string spoken = extract_speakable_text(*last_bot);
-    if (spoken.empty()) return;
-    std::string bot_id = tv.is_group ? "" : tv.chat_id;
-    enqueue_speak_locked(spoken, bot_id, last_bot->id);
-    voice_cv_.notify_one();
+    if (spoken.empty()) {
+        reply_speaker_.reset();
+        return;
+    }
+    std::string final_run = !last_bot->run_id.empty() ? last_bot->run_id : run_key;
+    auto remaining = reply_speaker_.take_final(final_run, spoken);
+    if (!remaining.empty()) {
+        bool has_live_queue = (tts_pending_items_ > 0 || state_.voice_speaking || state_.voice_preparing);
+        push_tts_utterances_locked(remaining, bot_id, last_bot->id, !has_live_queue, true, "final", final_run);
+        tts_fetch_cv_.notify_one();
+    } else if (voice_turn_active_ && config_.voice_continuous && !state_.voice_speaking && !state_.voice_preparing) {
+        std::thread([this]() { schedule_continuous_reopen(); }).detach();
+    }
+    if (tts_turn_run_id_ == final_run && tts_turn_seq_ > 0) {
+        std::ostringstream oss;
+        oss << "run=\"" << trace_preview(final_run, 32) << "\""
+            << " total_sentences=" << tts_turn_seq_
+            << " stream_sentences=" << tts_turn_stream_count_
+            << " final_sentences=" << tts_turn_final_count_
+            << " total_chars=" << tts_turn_chars_
+            << " reply_chars=" << count_utf8_chars(spoken);
+        trace_voice("TTS_TURN_SUMMARY", oss.str());
+    }
 }
 
 std::vector<std::string> RakazoClient::build_headers(const std::string &token,
@@ -904,6 +1467,12 @@ void RakazoClient::do_bootstrap(const std::string &server, const std::string &to
     sse_cv_.notify_all();
     if (ready_ok) {
         sync_device_bridge_now(server, token, profile.user_id, false);
+        std::string active_sp;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            active_sp = state_.active_space_id;
+        }
+        do_sync_camera_skill(server, token, active_sp, false);
     }
 }
 
@@ -1360,7 +1929,12 @@ void RakazoClient::worker_loop() {
                 save_client_config(config_path_, config_, serr);
                 thread_sse_wanted_ = false;
                 notify_sse_wanted_ = false;
-                stop_speaking_locked();
+                stop_speaking_locked(true);
+                reply_speaker_.reset();
+                voice_turn_active_ = false;
+                stt_epoch_.fetch_add(1);
+                stt_queue_.clear();
+                stt_parts_.clear();
                 image_cache_.clear();
                 image_lru_.clear();
                 last_spoken_chat_id_.clear();
@@ -1372,6 +1946,8 @@ void RakazoClient::worker_loop() {
                 state_.voice = VoiceStatus{};
                 state_.voice_recording = false;
                 state_.voice_transcribing = false;
+                state_.voice_partial_text.clear();
+                state_.voice_speaking_caption.clear();
                 state_.voice_error.clear();
                 state_.chats.clear();
                 state_.spaces.clear();
@@ -1382,7 +1958,9 @@ void RakazoClient::worker_loop() {
                 state_.error_message.clear();
                 state_.status_message = "Signed out";
             }
-            voice_cv_.notify_all();
+            stt_cv_.notify_all();
+            tts_fetch_cv_.notify_all();
+            tts_play_cv_.notify_all();
             sse_cv_.notify_all();
             break;
         }
@@ -1728,30 +2306,9 @@ void RakazoClient::worker_loop() {
             break;
         }
 
-        case CmdKind::FinishVoiceRec: {
-            std::vector<uint8_t> wav;
-            float rms = 0.0f;
-            std::string rerr;
-            if (!audio_recorder_.stop_and_read(wav, rms, rerr)) {
-                std::lock_guard<std::mutex> lk(mutex_);
-                state_.voice_transcribing = false;
-                state_.voice_error = rerr.empty() ? "Recording failed" : rerr;
-                break;
-            }
-            if (rms < 0.000015f) {
-                std::lock_guard<std::mutex> lk(mutex_);
-                state_.voice_transcribing = false;
-                state_.voice_error = "No speech detected";
-                break;
-            }
-            do_transcribe_wav(server, token, active_space, lang, wav, cmd.flag);
+        case CmdKind::FinishVoiceRec:
+        case CmdKind::TranscribeWav:
             break;
-        }
-
-        case CmdKind::TranscribeWav: {
-            do_transcribe_wav(server, token, active_space, lang, cmd.bytes, cmd.flag);
-            break;
-        }
 
         case CmdKind::SyncStreamPref: {
             if (!server.empty() && !token.empty()) {
@@ -1771,6 +2328,11 @@ void RakazoClient::worker_loop() {
                 uid = state_.me.user_id;
             }
             sync_device_bridge_now(server, token, uid, cmd.flag);
+            break;
+        }
+
+        case CmdKind::SyncCameraSkill: {
+            do_sync_camera_skill(server, token, active_space, cmd.flag);
             break;
         }
         }
@@ -1986,24 +2548,48 @@ void RakazoClient::notify_sse_loop() {
     }
 }
 
-void RakazoClient::do_transcribe_wav(const std::string &server,
-                                     const std::string &token,
-                                     const std::string &space_id,
-                                     const std::string &lang,
-                                     const std::vector<uint8_t> &wav,
-                                     bool auto_send) {
-    if (server.empty() || token.empty() || wav.empty()) {
-        std::lock_guard<std::mutex> lk(mutex_);
-        state_.voice_transcribing = false;
-        state_.voice_error = "Not connected";
-        return;
+std::string RakazoClient::join_transcript_parts(const std::vector<std::string> &parts) {
+    std::string out;
+    for (const auto &raw : parts) {
+        size_t s = 0;
+        while (s < raw.size() && std::isspace(static_cast<unsigned char>(raw[s]))) ++s;
+        size_t e = raw.size();
+        while (e > s && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+        if (s >= e) continue;
+        std::string t = raw.substr(s, e - s);
+        if (out.empty()) {
+            out = std::move(t);
+        } else {
+            bool non_ascii = (static_cast<unsigned char>(out.back()) >= 0x80u) ||
+                             (static_cast<unsigned char>(t.front()) >= 0x80u);
+            if (!non_ascii) out.push_back(' ');
+            out += t;
+        }
     }
+    return out;
+}
+
+bool RakazoClient::transcribe_one_wav(const std::string &server,
+                                      const std::string &token,
+                                      const std::string &space_id,
+                                      const std::string &lang,
+                                      const std::vector<uint8_t> &wav,
+                                      uint64_t stt_epoch,
+                                      std::string &out_text,
+                                      std::string &out_err) {
+    out_text.clear();
+    out_err.clear();
+    if (server.empty() || token.empty() || wav.empty()) {
+        out_err = "Not connected";
+        return false;
+    }
+    if (stop_.load() || stt_epoch_.load() != stt_epoch) return false;
 
     nlohmann::json payload = {
         {"audioBase64", base64_encode(wav.data(), wav.size())},
         {"mimeType", "audio/wav"},
     };
-    if (lang == "zh-CN") payload["language"] = "zh";
+    if (lang == "zh-CN" || lang == "auto") payload["language"] = "zh";
     else if (lang == "en") payload["language"] = "en";
     else if (lang == "ja") payload["language"] = "ja";
 
@@ -2014,70 +2600,153 @@ void RakazoClient::do_transcribe_wav(const std::string &server,
         hdrs,
         payload.dump(),
         8000,
-        35000,
-        [this]() { return stop_.load(); },
+        30000,
+        [this, stt_epoch]() { return stop_.load() || stt_epoch_.load() != stt_epoch; },
         512u * 1024u);
 
+    if (stop_.load() || stt_epoch_.load() != stt_epoch) return false;
     if (!res.error.empty() || res.status_code < 200 || res.status_code >= 300) {
-        std::lock_guard<std::mutex> lk(mutex_);
-        state_.voice_transcribing = false;
         if (res.status_code == 401) {
+            std::lock_guard<std::mutex> lk(mutex_);
             handle_auth_rejected_locked();
+            out_err = "Session expired";
         } else {
-            state_.voice_error = extract_api_error(res.body, res.status_code, res.error);
+            out_err = extract_api_error(res.body, res.status_code, res.error);
         }
-        return;
+        return false;
     }
-
-    std::string transcript;
     try {
         auto j = nlohmann::json::parse(res.body);
         if (j.is_object() && j.contains("text") && j["text"].is_string()) {
-            transcript = j["text"].get<std::string>();
+            std::string t = j["text"].get<std::string>();
+            while (!t.empty() && std::isspace(static_cast<unsigned char>(t.front()))) t.erase(t.begin());
+            while (!t.empty() && std::isspace(static_cast<unsigned char>(t.back()))) t.pop_back();
+            out_text = std::move(t);
+            return true;
         }
     } catch (...) {
     }
-    // Trim whitespace
-    while (!transcript.empty() && std::isspace(static_cast<unsigned char>(transcript.front()))) {
-        transcript.erase(transcript.begin());
-    }
-    while (!transcript.empty() && std::isspace(static_cast<unsigned char>(transcript.back()))) {
-        transcript.pop_back();
-    }
+    return true;
+}
 
-    if (transcript.empty()) {
-        std::lock_guard<std::mutex> lk(mutex_);
-        state_.voice_transcribing = false;
-        state_.voice_error = "Didn't catch that";
-        return;
-    }
-
-    bool can_send = false;
-    {
-        std::lock_guard<std::mutex> lk(mutex_);
-        state_.voice_transcribing = false;
-        state_.voice_error.clear();
-        can_send = auto_send && !state_.thread.chat_id.empty();
-        if (!can_send) {
-            state_.voice_transcript_text = transcript;
-            state_.voice_transcript_seq++;
+void RakazoClient::stt_loop() {
+    while (!stop_.load()) {
+        SttTask task;
+        {
+            std::unique_lock<std::mutex> lk(mutex_);
+            stt_cv_.wait(lk, [this]() { return stop_.load() || !stt_queue_.empty(); });
+            if (stop_.load()) break;
+            task = std::move(stt_queue_.front());
+            stt_queue_.pop_front();
         }
-        bump_revision_locked();
-    }
-    if (can_send) {
-        send_message(transcript);
+        if (stt_epoch_.load() != task.epoch) continue;
+
+        if (!task.is_final) {
+            if (task.wav.empty()) continue;
+            int64_t t0 = steady_now_ms();
+            std::string text, err;
+            if (transcribe_one_wav(task.server, task.token, task.space_id, task.lang, task.wav, task.epoch, text, err) &&
+                !text.empty()) {
+                int64_t lat_ms = steady_now_ms() - t0;
+                std::lock_guard<std::mutex> lk(mutex_);
+                if (stt_epoch_.load() == task.epoch) {
+                    int cidx = ++stt_chunk_count_;
+                    std::ostringstream oss;
+                    oss << "epoch=" << task.epoch
+                        << " chunk=" << cidx
+                        << " wav_bytes=" << task.wav.size()
+                        << " chars=" << count_utf8_chars(text)
+                        << " lat_ms=" << lat_ms
+                        << " text=\"" << trace_preview(text, 28) << "\"";
+                    trace_voice("STT_CHUNK", oss.str());
+                    stt_parts_.push_back(std::move(text));
+                    state_.voice_partial_text = join_transcript_parts(stt_parts_);
+                    bump_revision_locked();
+                }
+            }
+            continue;
+        }
+
+        // Final tail transcription & stitched turn submission
+        std::string tail_err;
+        int64_t tail_ms = 0;
+        if (!task.wav.empty() && task.rms >= 0.000015f) {
+            int64_t t0 = steady_now_ms();
+            std::string tail_text;
+            bool ok = transcribe_one_wav(task.server, task.token, task.space_id, task.lang, task.wav, task.epoch, tail_text, tail_err);
+            tail_ms = steady_now_ms() - t0;
+            if (ok && !tail_text.empty()) {
+                std::lock_guard<std::mutex> lk(mutex_);
+                if (stt_epoch_.load() == task.epoch) {
+                    stt_parts_.push_back(std::move(tail_text));
+                    state_.voice_partial_text = join_transcript_parts(stt_parts_);
+                    bump_revision_locked();
+                }
+            }
+        } else if (!task.had_committed) {
+            if (!task.rec_error.empty()) tail_err = task.rec_error;
+            else if (task.rms < 0.000015f) tail_err = "No speech detected";
+        }
+
+        bool can_send = false;
+        std::string transcript;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            if (stt_epoch_.load() != task.epoch) continue;
+            transcript = join_transcript_parts(stt_parts_);
+            int chunks = stt_chunk_count_;
+            stt_parts_.clear();
+            stt_chunk_count_ = 0;
+            state_.voice_transcribing = false;
+            state_.voice_partial_text.clear();
+            if (transcript.empty()) {
+                state_.voice_error = tail_err.empty() ? "Didn't catch that" : tail_err;
+                std::ostringstream oss;
+                oss << "epoch=" << task.epoch
+                    << " wav_bytes=" << task.wav.size()
+                    << " rms=" << task.rms
+                    << " chunks=" << chunks
+                    << " tail_ms=" << tail_ms
+                    << " err=\"" << trace_preview(state_.voice_error, 32) << "\"";
+                trace_voice("STT_EMPTY", oss.str());
+                bump_revision_locked();
+                continue;
+            }
+            state_.voice_error.clear();
+            can_send = task.auto_send && !state_.thread.chat_id.empty();
+            std::ostringstream oss;
+            oss << "epoch=" << task.epoch
+                << " wav_bytes=" << task.wav.size()
+                << " rms=" << task.rms
+                << " chunks=" << chunks
+                << " total_chars=" << count_utf8_chars(transcript)
+                << " tail_ms=" << tail_ms
+                << " auto_send=" << (can_send ? 1 : 0)
+                << " text=\"" << trace_preview(transcript, 28) << "\"";
+            trace_voice("STT_FINAL", oss.str());
+            if (can_send) {
+                voice_turn_active_ = true;
+            } else {
+                state_.voice_transcript_text = transcript;
+                state_.voice_transcript_seq++;
+            }
+            bump_revision_locked();
+        }
+        if (can_send) {
+            send_message(transcript);
+        }
     }
 }
 
-void RakazoClient::voice_loop() {
+void RakazoClient::tts_fetch_loop() {
     while (!stop_.load()) {
-        SpeakTask task;
+        TtsTextTask task;
         {
             std::unique_lock<std::mutex> lk(mutex_);
-            voice_cv_.wait(lk, [this]() { return stop_.load() || !speak_queue_.empty(); });
+            tts_fetch_cv_.wait(lk, [this]() { return stop_.load() || !tts_text_queue_.empty(); });
             if (stop_.load()) break;
-            task = std::move(speak_queue_.front());
-            speak_queue_.pop_front();
+            task = std::move(tts_text_queue_.front());
+            tts_text_queue_.pop_front();
         }
 
         auto cancelled = [this, ep = task.epoch]() {
@@ -2085,119 +2754,227 @@ void RakazoClient::voice_loop() {
         };
         if (cancelled()) continue;
 
+        auto clip = std::make_shared<TtsClipStream>();
+        clip->epoch = task.epoch;
+        clip->utterance = task.text;
+        clip->message_id = task.message_id;
+        clip->source = task.source;
+        clip->run_key = task.run_key;
+        clip->seq = task.seq;
+        clip->enqueued_ms = task.enqueued_ms;
+        clip->is_final = task.is_final;
+
         auto hdrs = build_headers(task.token, task.space_id, task.lang);
-        nlohmann::json prep_in = {{"text", task.text}};
-        if (!task.bot_id.empty()) prep_in["botId"] = task.bot_id;
+        nlohmann::json speak_in = {{"text", task.text}};
+        if (!task.bot_id.empty()) speak_in["botId"] = task.bot_id;
 
-        HttpResponse pres = HttpClient::request(
-            "POST",
-            task.server + "/rpc/voice/prepare",
+        bool enqueued = false;
+        std::string err_body, transport_err;
+        int64_t fetch_start_ms = steady_now_ms();
+        int64_t ttfb_ms = -1;
+        size_t rx_bytes = 0;
+        long status = HttpClient::stream_post(
+            task.server + "/api/voice/speak",
             hdrs,
-            wrap_orpc_input(prep_in).dump(),
+            speak_in.dump(),
             8000,
-            20000,
-            cancelled);
+            45000,
+            [&](long /*st*/, const std::vector<std::pair<std::string, std::string>> &resp_hdrs) -> bool {
+                if (cancelled()) return false;
+                ttfb_ms = steady_now_ms() - fetch_start_ms;
+                for (const auto &kv : resp_hdrs) {
+                    std::string k = kv.first;
+                    for (char &ch : k) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    if (k == "content-type") {
+                        clip->mime_type = kv.second;
+                        break;
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mutex_);
+                    if (voice_epoch_.load() != task.epoch) return false;
+                    tts_play_queue_.push_back(clip);
+                    enqueued = true;
+                }
+                tts_play_cv_.notify_one();
+                return true;
+            },
+            [&](const char *data, size_t len) -> bool {
+                if (cancelled()) return false;
+                if (len > 0) {
+                    rx_bytes += len;
+                    std::lock_guard<std::mutex> clk(clip->mu);
+                    if (clip->aborted) return false;
+                    clip->chunks.emplace_back(data, len);
+                    clip->cv.notify_one();
+                }
+                return true;
+            },
+            cancelled,
+            err_body,
+            transport_err,
+            6u * 1024u * 1024u);
 
-        if (cancelled()) continue;
+        int64_t fetch_ms = steady_now_ms() - fetch_start_ms;
+        {
+            std::ostringstream oss;
+            oss << "epoch=" << task.epoch
+                << " run=\"" << trace_preview(task.run_key, 32) << "\""
+                << " src=\"" << task.source << "\""
+                << " seq=" << task.seq
+                << " chars=" << count_utf8_chars(task.text)
+                << " status=" << status
+                << " mime=\"" << trace_preview(clip->mime_type, 24) << "\""
+                << " bytes=" << rx_bytes
+                << " ttfb_ms=" << (ttfb_ms >= 0 ? ttfb_ms : fetch_ms)
+                << " fetch_ms=" << fetch_ms;
+            if (!transport_err.empty()) oss << " err=\"" << trace_preview(transport_err, 32) << "\"";
+            trace_voice("TTS_FETCH", oss.str());
+        }
 
-        std::vector<std::string> utterances;
-        bool ready = false;
-        if (!pres.error.empty() || pres.status_code < 200 || pres.status_code >= 300) {
+        {
+            std::lock_guard<std::mutex> clk(clip->mu);
+            if (!cancelled() && (!transport_err.empty() || status < 200 || status >= 300)) {
+                clip->error = extract_api_error(err_body, status, transport_err);
+            }
+            clip->eof = true;
+            clip->cv.notify_all();
+        }
+
+        if (!enqueued && !cancelled()) {
             std::lock_guard<std::mutex> lk(mutex_);
             if (voice_epoch_.load() == task.epoch) {
-                state_.voice_preparing = false;
-                state_.voice_speaking = false;
-                state_.voice_speaking_msg_id.clear();
-                state_.voice_error = extract_api_error(pres.body, pres.status_code, pres.error);
+                if (tts_pending_items_ > 0) tts_pending_items_--;
+                state_.voice_error = clip->error.empty() ? "Voice synthesis failed" : clip->error;
+                if (tts_pending_items_ == 0 && !state_.voice_speaking) {
+                    state_.voice_preparing = false;
+                    state_.voice_speaking_msg_id.clear();
+                    state_.voice_speaking_caption.clear();
+                }
                 bump_revision_locked();
             }
-            continue;
         }
-        nlohmann::json prep_data;
-        std::string perr;
-        if (!unwrap_orpc_response(pres.body, prep_data, perr) ||
-            !parse_voice_prepare(prep_data, ready, utterances) || !ready || utterances.empty()) {
-            std::lock_guard<std::mutex> lk(mutex_);
-            if (voice_epoch_.load() == task.epoch) {
-                state_.voice_preparing = false;
-                state_.voice_speaking = false;
-                state_.voice_speaking_msg_id.clear();
-                if (!ready) state_.voice_error = "Voice TTS not configured";
-                bump_revision_locked();
-            }
-            continue;
+    }
+}
+
+void RakazoClient::tts_play_loop() {
+    while (!stop_.load()) {
+        std::shared_ptr<TtsClipStream> clip;
+        {
+            std::unique_lock<std::mutex> lk(mutex_);
+            tts_play_cv_.wait(lk, [this]() { return stop_.load() || !tts_play_queue_.empty(); });
+            if (stop_.load()) break;
+            clip = std::move(tts_play_queue_.front());
+            tts_play_queue_.pop_front();
+            active_tts_clip_ = clip;
         }
+        if (!clip) continue;
+
+        auto cancelled = [this, ep = clip->epoch]() {
+            return stop_.load() || voice_epoch_.load() != ep;
+        };
 
         const char *mute_env = std::getenv("M5_RAKAZO_DISABLE_AUDIO_PLAYBACK");
         bool playback_disabled = (mute_env && mute_env[0] && mute_env[0] != '0');
 
-        for (const auto &utt : utterances) {
-            if (cancelled()) break;
-            nlohmann::json speak_in = {{"text", utt}};
-            if (!task.bot_id.empty()) speak_in["botId"] = task.bot_id;
-
-            HttpResponse sres = HttpClient::request(
-                "POST",
-                task.server + "/api/voice/speak",
-                hdrs,
-                speak_in.dump(),
-                8000,
-                45000,
-                cancelled,
-                6u * 1024u * 1024u);
-
-            if (cancelled()) break;
-
-            if (!sres.error.empty() || sres.status_code < 200 || sres.status_code >= 300 || sres.body.empty()) {
-                std::lock_guard<std::mutex> lk(mutex_);
-                if (voice_epoch_.load() == task.epoch) {
-                    state_.voice_error = extract_api_error(sres.body, sres.status_code, sres.error);
-                    bump_revision_locked();
-                }
-                break;
-            }
-
-            std::string ct;
-            for (const auto &kv : sres.headers) {
-                std::string k = kv.first;
-                for (char &ch : k) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                if (k == "content-type") {
-                    ct = kv.second;
-                    break;
-                }
-            }
-
-            {
-                std::lock_guard<std::mutex> lk(mutex_);
-                if (voice_epoch_.load() != task.epoch) break;
+        if (!cancelled()) {
+            std::lock_guard<std::mutex> lk(mutex_);
+            if (voice_epoch_.load() == clip->epoch) {
                 state_.voice_preparing = false;
                 state_.voice_speaking = true;
+                state_.voice_speaking_msg_id = clip->message_id;
+                state_.voice_speaking_caption = clip->utterance;
                 bump_revision_locked();
-            }
-
-            if (!playback_disabled) {
-                std::string play_err;
-                if (!audio_player_.play_bytes(sres.body, ct, play_err)) {
-                    if (!cancelled() && !play_err.empty()) {
-                        std::lock_guard<std::mutex> lk(mutex_);
-                        if (voice_epoch_.load() == task.epoch) {
-                            state_.voice_error = play_err;
-                            bump_revision_locked();
-                        }
-                    }
-                    break;
-                }
             }
         }
 
+        std::string play_err;
+        int64_t play_start_ms = steady_now_ms();
+        int64_t first_chunk_ms = 0;
+        bool saw_chunk = false;
+        std::unique_ptr<AudioPlayer::StreamSession> session;
+        if (!playback_disabled && !cancelled()) {
+            session = audio_player_.open_stream(clip->mime_type, play_err);
+        }
+
+        while (!cancelled()) {
+            std::string chunk;
+            bool done = false;
+            {
+                std::unique_lock<std::mutex> clk(clip->mu);
+                clip->cv.wait(clk, [&]() { return clip->aborted || !clip->chunks.empty() || clip->eof || cancelled(); });
+                if (clip->aborted || cancelled()) break;
+                if (!clip->chunks.empty()) {
+                    chunk = std::move(clip->chunks.front());
+                    clip->chunks.pop_front();
+                } else if (clip->eof) {
+                    done = true;
+                }
+            }
+            if (!chunk.empty()) {
+                if (!saw_chunk) {
+                    saw_chunk = true;
+                    first_chunk_ms = steady_now_ms();
+                }
+                if (session && !session->write(chunk.data(), chunk.size())) {
+                    break;
+                }
+            }
+            if (done) break;
+        }
+
+        if (session) {
+            if (cancelled()) {
+                session->abort();
+            } else {
+                session->finish(play_err);
+            }
+        }
+        {
+            int64_t play_done_ms = steady_now_ms();
+            std::ostringstream oss;
+            oss << "epoch=" << clip->epoch
+                << " run=\"" << trace_preview(clip->run_key, 32) << "\""
+                << " src=\"" << clip->source << "\""
+                << " seq=" << clip->seq
+                << " chars=" << count_utf8_chars(clip->utterance)
+                << " first_chunk_ms=" << (saw_chunk ? (first_chunk_ms - play_start_ms) : 0)
+                << " enqueue_to_sound_ms=" << ((saw_chunk && clip->enqueued_ms > 0) ? (first_chunk_ms - clip->enqueued_ms) : 0)
+                << " play_ms=" << (play_done_ms - play_start_ms)
+                << " aborted=" << (cancelled() ? 1 : 0);
+            if (!play_err.empty()) oss << " err=\"" << trace_preview(play_err, 32) << "\"";
+            trace_voice("TTS_PLAY", oss.str());
+        }
+
+        std::string fetch_err;
+        {
+            std::lock_guard<std::mutex> clk(clip->mu);
+            fetch_err = clip->error;
+        }
+
+        bool reopen_mic = false;
         {
             std::lock_guard<std::mutex> lk(mutex_);
-            if (voice_epoch_.load() == task.epoch) {
-                state_.voice_preparing = false;
-                state_.voice_speaking = false;
-                state_.voice_speaking_msg_id.clear();
+            if (active_tts_clip_ == clip) active_tts_clip_.reset();
+            if (voice_epoch_.load() == clip->epoch) {
+                if (tts_pending_items_ > 0) tts_pending_items_--;
+                if (!fetch_err.empty()) state_.voice_error = fetch_err;
+                else if (!play_err.empty() && !cancelled()) state_.voice_error = play_err;
+
+                if (tts_pending_items_ == 0 && tts_text_queue_.empty() && tts_play_queue_.empty()) {
+                    state_.voice_preparing = false;
+                    state_.voice_speaking = false;
+                    state_.voice_speaking_msg_id.clear();
+                    state_.voice_speaking_caption.clear();
+                    if (clip->is_final && voice_turn_active_ && config_.voice_continuous && !state_.thread.is_running()) {
+                        reopen_mic = true;
+                    }
+                }
                 bump_revision_locked();
             }
+        }
+        if (reopen_mic) {
+            schedule_continuous_reopen();
         }
     }
 }

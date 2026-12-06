@@ -2,6 +2,7 @@
 #include "compat/input_keys.h"
 #include "keyboard_input.h"
 #include "rakazo_client.h"
+#include "rakazo_kandao_skill.h"
 #include "rakazo_ui.h"
 
 #include <csignal>
@@ -210,8 +211,8 @@ static void run_capture_scenario(rakazo::RakazoApp &app, const std::string &out_
     press(KEY_7, "7");
     wait_ms(250);
     app.capture_png(out_dir + "/rakazo-settings-320x170.png");
-    // Move to "Change Server / Login" (index 13)
-    for (int i = 0; i < 13; ++i) press(KEY_X, "x");
+    // Move to "Change Server / Login" (index 16)
+    for (int i = 0; i < 16; ++i) press(KEY_X, "x");
     press(KEY_ENTER);
     wait_ms(300);
     app.capture_png(out_dir + "/rakazo-login-320x170.png");
@@ -221,6 +222,12 @@ int main(int argc, char **argv) {
     std::string capture_dir;
     std::string config_override;
     for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--kandao-focus") == 0) {
+            std::signal(SIGPIPE, SIG_IGN);
+            std::vector<std::string> sub_args;
+            for (int j = i + 1; j < argc; ++j) sub_args.emplace_back(argv[j]);
+            return rakazo::run_kandao_focus_cli(sub_args);
+        }
         if (std::strcmp(argv[i], "--capture-scenario") == 0 && i + 1 < argc) {
             capture_dir = argv[++i];
         } else if (std::strcmp(argv[i], "--config") == 0 && i + 1 < argc) {

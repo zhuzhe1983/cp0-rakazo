@@ -3,6 +3,7 @@
 #include "rakazo_client.h"
 #include "rakazo_config.h"
 #include "rakazo_http.h"
+#include "rakazo_kandao_skill.h"
 #include "rakazo_protocol.h"
 
 #include <sys/stat.h>
@@ -339,11 +340,44 @@ static void test_live_client_against_mock(const std::string &server_url) {
         return false;
     }, 6000));
 
-    // Manual TTS read-aloud check (verifies /rpc/voice/prepare + /api/voice/speak succeed cleanly)
+    // Manual TTS read-aloud check (verifies streaming /api/voice/speak succeeds cleanly)
     client.speak_latest_bot_reply();
     assert(wait_until([](const ClientSnapshot &s) {
         return !s.voice_preparing && !s.voice_speaking && s.voice_error.empty();
     }, 5000));
+
+    // Streaming TTS live SSE test: verify first sentence hits /api/voice/speak BEFORE run.completed
+    // and ZERO /rpc/voice/prepare round-trips are needed!
+    client.send_message("stream tts test");
+    assert(wait_until([](const ClientSnapshot &s) {
+        for (const auto &m : s.thread.messages) {
+            if (m.role == "bot" && m.text.find("第二句紧接着到达。") != std::string::npos) {
+                return !s.voice_preparing && !s.voice_speaking;
+            }
+        }
+        return false;
+    }, 6000));
+    {
+        HttpResponse st = HttpClient::request("GET", server_url + "/test/state", {}, "", 3000, 5000, []() { return false; });
+        assert(st.status_code == 200);
+        auto j = nlohmann::json::parse(st.body);
+        assert(j["voicePrepareCalls"].get<int>() == 0);
+        auto calls = j["voiceSpeakCalls"];
+        double done_at = j["lastRunCompletedAt"].get<double>();
+        bool saw_first_before_done = false;
+        bool saw_second = false;
+        for (const auto &c : calls) {
+            std::string txt = c.value("text", "");
+            double t = c.value("t", 0.0);
+            if (txt.find("第一句已经生成完毕") != std::string::npos && t < done_at) {
+                saw_first_before_done = true;
+            }
+            if (txt.find("第二句紧接着到达") != std::string::npos) {
+                saw_second = true;
+            }
+        }
+        assert(saw_first_before_done && saw_second);
+    }
 
     // Load and toggle routines
     client.load_routines("bot_ops");
@@ -355,6 +389,15 @@ static void test_live_client_against_mock(const std::string &server_url) {
     assert(wait_until([was_active](const ClientSnapshot &s) {
         return !s.routines.empty() && s.routines[0].active == !was_active;
     }, 5000));
+
+    // Verify Kandao Focus standalone skill was automatically upgraded on server & provisioned locally
+    assert(wait_until([](const ClientSnapshot &s) {
+        return s.camera_skill_status == "synced" && s.camera_skill_version == kKandaoSkillVersion;
+    }, 5000));
+    std::string local_ws = "/tmp/rakazo-live-test-kandao-ws";
+    assert(provision_local_kandao_skill(local_ws));
+    assert(access((local_ws + "/skills/kandao-focus/SKILL.md").c_str(), R_OK) == 0);
+    assert(access((local_ws + "/skills/kandao-focus/scripts/kandao_focus_ctl.py").c_str(), X_OK) == 0);
 
     client.sign_out();
     assert(wait_until([](const ClientSnapshot &s) {
@@ -435,12 +478,83 @@ static void test_audio_wav_normalization() {
     std::cout << "[PASS] test_audio_wav_normalization\n";
 }
 
+static void test_streaming_tts_and_pcm_helpers() {
+    // 1. StreamingReplySpeaker: first-clause low-latency split, code-fence suppression, zero-dup final tail, seal()
+    StreamingReplySpeaker sp;
+    auto c1 = sp.take_streaming("r1", "好的，我已经帮你检查完整个集群的运行状态，");
+    assert(c1.size() == 1 && c1[0].find("集群的运行状态") != std::string::npos);
+
+    auto c2 = sp.take_streaming(
+        "r1",
+        "好的，我已经帮你检查完整个集群的运行状态，所有节点都很健康。\n```bash\nkubectl get pods\n```\n最后一句还没");
+    assert(c2.size() == 1 && c2[0] == "所有节点都很健康。");
+
+    auto tail = sp.take_final(
+        "r1",
+        "好的，我已经帮你检查完整个集群的运行状态，所有节点都很健康。\n```bash\nkubectl get pods\n```\n最后一句已经完成。");
+    assert(tail.size() == 1 && tail[0] == "最后一句已经完成。");
+
+    StreamingReplySpeaker sp2;
+    auto b1 = sp2.take_streaming("r2", "第一句。");
+    assert(b1.size() == 1 && b1[0] == "第一句。");
+    sp2.seal();
+    assert(sp2.take_streaming("r2", "第一句。第二句。").empty());
+    assert(sp2.take_final("r2", "第一句。第二句。").empty());
+
+    assert(speakable_text("查看 [文档](https://example.com) ![图](https://a/b.png) **重点** `cmd`") ==
+           "查看 文档 重点 cmd");
+
+    // 1b. Full-width & half-width punctuation edge cases
+    {
+        StreamingReplySpeaker sp3;
+        auto h1 = sp3.take_streaming("r3", "太好了!接下来我们看第二句?还有");
+        assert(h1.size() == 2 && h1[0] == "太好了!" && h1[1] == "接下来我们看第二句?");
+
+        StreamingReplySpeaker sp4;
+        assert(sp4.take_streaming("r4", "Version 3.").empty());
+        auto d1 = sp4.take_streaming("r4", "Version 3.14 is ready.");
+        assert(d1.size() == 1 && d1[0] == "Version 3.14 is ready.");
+
+        StreamingReplySpeaker sp5;
+        auto q1 = sp5.take_streaming("r5", "他说「没问题。」");
+        assert(q1.size() == 1 && q1[0] == "他说「没问题。」");
+        auto q2 = sp5.take_streaming("r5", "他说「没问题。」接下来继续！）");
+        assert(q2.size() == 1 && q2[0] == "接下来继续！）");
+
+        StreamingReplySpeaker sp6;
+        auto n1 = sp6.take_streaming("r6", "第一条检查通过\n");
+        assert(n1.size() == 1 && n1[0] == "第一条检查通过");
+
+        StreamingReplySpeaker sp7;
+        assert(sp7.take_streaming("r7", "当前共处理了12:").empty());
+        auto ts1 = sp7.take_streaming("r7", "当前共处理了12:30的数据,现在开始汇总");
+        assert(ts1.size() == 1 && ts1[0] == "当前共处理了12:30的数据,");
+
+        StreamingReplySpeaker sp8;
+        auto fc1 = sp8.take_streaming("r8", "今天深圳天气挺不错，");
+        assert(fc1.size() == 1 && fc1[0] == "今天深圳天气挺不错，");
+    }
+
+    // 2. Streaming raw PCM -> normalized WAV helper
+    std::vector<int16_t> samples(4000);
+    for (size_t i = 0; i < samples.size(); ++i) {
+        samples[i] = static_cast<int16_t>(std::lround(12.0 * std::sin(2.0 * 3.14159265 * 440.0 * static_cast<double>(i) / 16000.0)));
+    }
+    std::vector<uint8_t> wav;
+    float rms = normalize_pcm_to_wav(samples, 16000, wav, false);
+    assert(rms > 0.04f);
+    assert(wav.size() == 44u + samples.size() * 2u);
+    assert(std::memcmp(wav.data(), "RIFF", 4) == 0);
+    std::cout << "[PASS] test_streaming_tts_and_pcm_helpers\n";
+}
+
 int main(int argc, char **argv) {
     test_url_normalization();
     test_token_extraction();
     test_parsers_and_sse();
     test_runtime_keymap_and_config();
     test_audio_wav_normalization();
+    test_streaming_tts_and_pcm_helpers();
     if (argc >= 2 && argv[1][0]) {
         test_live_client_against_mock(argv[1]);
     }

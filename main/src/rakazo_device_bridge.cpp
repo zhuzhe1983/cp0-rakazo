@@ -1,6 +1,7 @@
 #include "rakazo_device_bridge.h"
 
 #include "rakazo_http.h"
+#include "rakazo_kandao_skill.h"
 #include "rakazo_protocol.h"
 
 #include <curl/curl.h>
@@ -410,6 +411,7 @@ void UserDeviceBridge::wake_io() {
 }
 
 void UserDeviceBridge::start() {
+    ensure_shared_kandao_skill();
     std::lock_guard<std::mutex> lk(mutex_);
     if (started_) return;
     stop_.store(false);
@@ -819,6 +821,7 @@ void UserDeviceBridge::loop() {
                         fs::remove(stopped_marker, ec);
                         bool fresh = !fs::is_directory(home, ec);
                         fs::create_directories(home, ec);
+                        provision_local_kandao_skill(home.string());
                         emit({{"value", {
                                   {"id", "desktop-" + key},
                                   {"botId", bot_id},
@@ -831,6 +834,7 @@ void UserDeviceBridge::loop() {
                         emit({{"value", is_running()}});
                         emit({{"done", true}});
                     } else if (method == "prepare") {
+                        provision_local_kandao_skill(home.string());
                         emit({{"value", nullptr}});
                         emit({{"done", true}});
                     } else if (method == "snapshot") {
@@ -1150,6 +1154,9 @@ void UserDeviceBridge::loop() {
                             close(err_p[0]); close(err_p[1]);
                             if (chdir(cwd.c_str()) != 0) _exit(126);
                             for (const auto &uk : unset_keys) unsetenv(uk.c_str());
+                            if (::access("/usr/share/APPLaunch/bin/rakazo-kandao-focus", X_OK) == 0) {
+                                setenv("RAKAZO_KANDAO_CTL", "/usr/share/APPLaunch/bin/rakazo-kandao-focus", 0);
+                            }
                             for (const auto &kv : set_envs) setenv(kv.first.c_str(), kv.second.c_str(), 1);
                             std::vector<char *> cargv;
                             cargv.reserve(argv_strs.size() + 1);

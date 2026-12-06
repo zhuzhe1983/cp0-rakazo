@@ -54,6 +54,7 @@ private:
     void rebuild_fonts_for_lang(UiLang lang);
     const lv_font_t *font_body() const;
     const lv_font_t *font_title() const;
+    const lv_font_t *font_quick() const;
     const lv_font_t *font_mono() const;
 
     void switch_screen(Screen next);
@@ -110,6 +111,7 @@ private:
     uint64_t last_voice_transcript_seq_ = 0;
     std::string last_voice_error_;
     int last_rec_seconds_ = -1;
+    uint64_t last_voice_ui_ms_ = 0;
     lv_obj_t *voice_bar_label_ = nullptr;
 
     UiLang ui_lang_ = UiLang::En;
@@ -165,12 +167,13 @@ private:
     int routines_index_ = 0;
     int settings_index_ = 0;
 
-    // Loaded TinyTTF font sets
+    // Loaded TinyTTF font sets (14px quick/compact, 15px body, 16px title)
     struct FontSet {
         bool attempted = false;
         std::vector<unsigned char> data;
-        lv_font_t *f12 = nullptr;
         lv_font_t *f14 = nullptr;
+        lv_font_t *f15 = nullptr;
+        lv_font_t *f16 = nullptr;
     };
     FontSet font_latin_;
     FontSet font_mono_;

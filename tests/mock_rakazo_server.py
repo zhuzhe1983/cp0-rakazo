@@ -83,11 +83,27 @@ class MockState:
         self.unread_ops = True
         self.routine_active = True
         self.stream_replies = False
+        self.agent_skills = [
+            {
+                "id": "skill_kandao_legacy",
+                "name": "kandao-focus",
+                "description": "Legacy v1 Kandao Focus skill",
+                "content": "---\nname: kandao-focus\ndescription: Legacy\n---\n<!-- cardputerzero-rakazo-skill: kandao-focus v1 -->\nOld body",
+                "source": "user",
+                "readOnly": False,
+                "files": {},
+                "createdAt": "2026-11-28T00:00:00Z",
+                "updatedAt": "2026-11-28T00:00:00Z",
+            }
+        ]
         self.paired_devices = []
         self.revoked_devices = 0
         self.ws_sock = None
         self.ws_lock = threading.Lock()
         self.ws_ready = threading.Event()
+        self.voice_prepare_calls = 0
+        self.voice_speak_calls = []
+        self.last_run_completed_at = 0.0
         self.messages = [
             {
                 "id": "msg_1",
@@ -210,6 +226,9 @@ class Handler(BaseHTTPRequestHandler):
                         "pairedCount": len(STATE.paired_devices),
                         "revokedCount": STATE.revoked_devices,
                         "wsConnected": STATE.ws_ready.is_set(),
+                        "voicePrepareCalls": STATE.voice_prepare_calls,
+                        "voiceSpeakCalls": STATE.voice_speak_calls,
+                        "lastRunCompletedAt": STATE.last_run_completed_at,
                     },
                 )
             return
@@ -580,6 +599,27 @@ class Handler(BaseHTTPRequestHandler):
                 )
 
             def produce_reply():
+                if text == "stream tts test":
+                    time.sleep(0.05)
+                    STATE.push_thread_event({"type": "run.started", "seq": user_seq + 1, "runId": "run_stts", "payload": {}})
+                    STATE.push_thread_event({"type": "thread.progress", "seq": user_seq + 2, "runId": "run_stts", "payload": {"delta": "第一句已经生成完毕。"}})
+                    time.sleep(0.45)
+                    STATE.push_thread_event({"type": "thread.progress", "seq": user_seq + 3, "runId": "run_stts", "payload": {"delta": "第二句紧接着到达。"}})
+                    with STATE.lock:
+                        STATE.seq = user_seq + 4
+                        bot_msg = {
+                            "id": f"msg_b_{STATE.seq}",
+                            "threadId": "th_ops",
+                            "seq": STATE.seq,
+                            "role": "bot",
+                            "runId": "run_stts",
+                            "blocks": [{"kind": "text", "text": "第一句已经生成完毕。第二句紧接着到达。"}],
+                        }
+                        STATE.messages.append(bot_msg)
+                        STATE.last_run_completed_at = time.monotonic()
+                    STATE.push_thread_event({"type": "thread.message.created", "seq": user_seq + 4, "runId": "run_stts", "payload": bot_msg})
+                    STATE.push_thread_event({"type": "run.completed", "seq": user_seq + 5, "runId": "run_stts", "payload": {}})
+                    return
                 time.sleep(0.15)
                 STATE.push_thread_event({"type": "run.started", "seq": user_seq + 1, "runId": "run_live", "payload": {}})
                 time.sleep(0.1)
@@ -676,12 +716,16 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/rpc/voice/prepare":
+            with STATE.lock:
+                STATE.voice_prepare_calls += 1
             text = str(inp.get("text", "")).strip()
             utts = [text] if text else []
             self._send_json(200, {"json": {"ready": True, "utterances": utts}})
             return
 
         if self.path == "/api/voice/speak":
+            with STATE.lock:
+                STATE.voice_speak_calls.append({"t": time.monotonic(), "text": str(body.get("text", ""))})
             # Minimal valid 44-byte + 16-byte silent WAV header
             wav = (
                 b"RIFF\x34\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00"
@@ -693,6 +737,77 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(wav)))
             self.end_headers()
             self.wfile.write(wav)
+            return
+
+        if self.path == "/rpc/agentSkills/list":
+            with STATE.lock:
+                items = [
+                    {
+                        "id": s["id"],
+                        "name": s["name"],
+                        "description": s["description"],
+                        "source": s["source"],
+                        "readOnly": s["readOnly"],
+                    }
+                    for s in STATE.agent_skills
+                ]
+            self._send_json(200, {"json": items})
+            return
+
+        if self.path == "/rpc/agentSkills/get":
+            sid = str(inp.get("skillId", ""))
+            nm = str(inp.get("name", "")).lower()
+            with STATE.lock:
+                found = next((s for s in STATE.agent_skills if (sid and s["id"] == sid) or (nm and s["name"].lower() == nm)), None)
+            if not found:
+                self._send_json(404, {"json": {"code": "NOT_FOUND", "message": "Skill not found"}})
+                return
+            self._send_json(200, {"json": {k: v for k, v in found.items() if k != "files"}})
+            return
+
+        if self.path == "/rpc/agentSkills/create":
+            content = str(inp.get("content", ""))
+            name = str(inp.get("name", "kandao-focus"))
+            desc = str(inp.get("description", "Kandao Focus control"))
+            for line in content.splitlines():
+                if line.startswith("name:"):
+                    name = line.split(":", 1)[1].strip()
+                elif line.startswith("description:"):
+                    desc = line.split(":", 1)[1].strip()
+            with STATE.lock:
+                rec = {
+                    "id": f"skill_{len(STATE.agent_skills) + 1}",
+                    "name": name,
+                    "description": desc,
+                    "content": content,
+                    "source": "user",
+                    "readOnly": False,
+                    "files": {},
+                    "createdAt": "2026-12-06T00:00:00Z",
+                    "updatedAt": "2026-12-06T00:00:00Z",
+                }
+                STATE.agent_skills.append(rec)
+            self._send_json(200, {"json": {k: v for k, v in rec.items() if k != "files"}})
+            return
+
+        if self.path == "/rpc/agentSkills/update":
+            sid = str(inp.get("skillId", ""))
+            with STATE.lock:
+                found = next((s for s in STATE.agent_skills if s["id"] == sid), None)
+                if not found:
+                    self._send_json(404, {"json": {"code": "NOT_FOUND", "message": "Skill not found"}})
+                    return
+                if "content" in inp and isinstance(inp["content"], str):
+                    found["content"] = inp["content"]
+                    found["updatedAt"] = "2026-12-06T00:00:01Z"
+                if "file" in inp and isinstance(inp["file"], dict):
+                    fpath = str(inp["file"].get("path", ""))
+                    fcontent = str(inp["file"].get("content", ""))
+                    if fpath:
+                        found["files"][fpath] = fcontent
+                        found["updatedAt"] = "2026-12-06T00:00:02Z"
+                out_rec = {k: v for k, v in found.items() if k != "files"}
+            self._send_json(200, {"json": out_rec})
             return
 
         if self.path == "/api/voice/transcribe":

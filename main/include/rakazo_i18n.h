@@ -37,6 +37,7 @@ struct UiStrings {
     const char *qa_older;
     const char *qa_reply;
     const char *qa_answer;
+    const char *qa_confirm;
     const char *qa_stop;
     const char *qa_retry;
     const char *qa_run_now;
@@ -82,6 +83,8 @@ struct UiStrings {
     const char *set_language;
     const char *set_auto_read;
     const char *set_auto_speak;
+    const char *set_vad_auto_stop;
+    const char *set_voice_continuous;
     const char *set_mic_source;
     const char *set_voice_status;
     const char *set_stream_replies;
@@ -89,6 +92,7 @@ struct UiStrings {
     const char *set_load_images;
     const char *set_auto_computer;
     const char *set_computer_status;
+    const char *set_camera_skill;
     const char *set_reconnect;
     const char *set_edit_login;
     const char *set_sign_out;
@@ -107,6 +111,9 @@ struct UiStrings {
     const char *pc_connected;
     const char *pc_pairing;
     const char *pc_off;
+    const char *skill_synced;
+    const char *skill_syncing;
+    const char *skill_local;
     const char *img_loading;
     const char *img_failed;
     const char *img_disabled;
